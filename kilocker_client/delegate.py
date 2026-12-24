@@ -30,6 +30,8 @@ from .http1 import ResponseParser
 from .servercheck import CheckError, default_roots, verify_handshake
 from .tls import ResponseReader, app_aad, body_chunks, seal_body_record
 
+CONNECT_TIMEOUT = 5.0       # seconds to reach KiLocker: TCP, TLS and WELCOME together; also check()'s limit
+
 
 class KiLockerError(Exception):
     """code / phase as KiLocker reports them. use_id is set once KiLocker wrote the head
@@ -136,7 +138,17 @@ class KiLocker:
     def mode(self):
         return "ticket" if self.ticket else "app"
 
-    async def connect(self):
+    async def connect(self, timeout=CONNECT_TIMEOUT):
+        """Connect to KiLocker unless the link is up. The limit covers TCP, TLS and WELCOME together, and the wait
+        for another caller's attempt; past it, TimeoutError."""
+        try:
+            await asyncio.wait_for(self._connect(), timeout)
+        except TimeoutError as e:
+            if e.errno is not None:     # the socket's own ETIMEDOUT, not this limit
+                raise
+            raise TimeoutError(f"no answer within {timeout:g} s") from None
+
+    async def _connect(self):
         async with self._lock:
             if self._writer is not None and not self._writer.is_closing():
                 return
@@ -144,23 +156,29 @@ class KiLocker:
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
             reader, writer = await asyncio.open_connection(self.host, self.port, ssl=ctx,
                                                            server_hostname=self.server_hostname)
-            keepalive(writer)
-            if self.ticket:
-                hello = {"v": 2, "client_id": self.client_id, "agent": self.agent, "mode": "ticket"}
-            else:
-                hello = {"v": 2, "client_id": self.client_id, "client_secret": self.client_secret,
-                         "agent": self.agent}
-            writer.write(wire.encode(0, wire.HELLO, hello))
-            await writer.drain()
-            sid, op, obj, _ = await wire.read_frame(reader)
-            if op != wire.WELCOME:
+            try:
+                keepalive(writer)
+                if self.ticket:
+                    hello = {"v": 2, "client_id": self.client_id, "agent": self.agent, "mode": "ticket"}
+                else:
+                    hello = {"v": 2, "client_id": self.client_id, "client_secret": self.client_secret,
+                             "agent": self.agent}
+                writer.write(wire.encode(0, wire.HELLO, hello))
+                await writer.drain()
+                try:
+                    sid, op, obj, _ = await wire.read_frame(reader)
+                except asyncio.IncompleteReadError:
+                    raise ConnectionError("the connection was closed before KiLocker answered") from None
+                if op != wire.WELCOME:
+                    raise KiLockerError(obj.get("code", "unauthorized"), obj.get("message", ""))
+            except BaseException:       # also the time limit: nothing half-open is left behind
                 writer.close()
-                raise KiLockerError(obj.get("code", "unauthorized"), obj.get("message", ""))
+                raise
             self.welcome = obj
             self._reader, self._writer = reader, writer
             self._reader_task = asyncio.create_task(self._read_loop(reader))
 
-    async def check(self, timeout=5.0):
+    async def check(self, timeout=CONNECT_TIMEOUT):
         """Is KiLocker reachable right now? Reconnects first if the link is down (as
         the next open() would), then makes a PING/PONG round trip on it. Returns None
         when up, else the reason. A link that does not answer in time is dropped, so
@@ -169,7 +187,7 @@ class KiLocker:
             q = self._queues[0] = asyncio.Queue()
             try:
                 if self._writer is None:
-                    await asyncio.wait_for(self.connect(), timeout)
+                    await self.connect(timeout)
                 await self.send(0, wire.PING, {})
                 op, obj, _ = await asyncio.wait_for(q.get(), timeout)
                 if op != wire.PONG:

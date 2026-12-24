@@ -249,7 +249,8 @@ class Sidecar:
                     if e.use_id:
                         resent_from, attempt = e.use_id, attempt + 1
                     continue
-                await self._error(writer, STATUS.get(e.code, 502), e.code, str(e), e.phase, e.retry_after, e.use_id)
+                await self._error(writer, STATUS.get(e.code, 502), e.code, str(e), e.phase, e.retry_after, e.use_id,
+                                  resent_from)
                 return True
             except Exception:
                 # anything else (a TLS alert, a frame that never came): the stream must not stay open at KiLocker
@@ -342,12 +343,14 @@ class Sidecar:
                      .encode() + (body if method == "GET" else b""))
         await writer.drain()
 
-    async def _error(self, writer, status, code, message, phase, retry_after=None, use_id=None):
+    async def _error(self, writer, status, code, message, phase, retry_after=None, use_id=None, resent_from=None):
         body = json.dumps({"error": {"type": "kilocker_error", "code": code, "message": message,
                                      "phase": phase}}).encode()
         extra = f"Retry-After: {retry_after}\r\n" if retry_after else ""
         if use_id:          # the head was written: this use is in the ledger
             extra += f"X-KiLocker-Use: {use_id}\r\n"
+        if resent_from:     # this error is the second send's; the first send is in the ledger too
+            extra += f"X-KiLocker-Resent: {resent_from}\r\n"
         writer.write(f"HTTP/1.1 {status} KiLocker\r\ncontent-type: application/json\r\ncontent-length: {len(body)}\r\n"
                      f"X-KiLocker-Error: {code}\r\n{extra}\r\n".encode() + body)
         await writer.drain()

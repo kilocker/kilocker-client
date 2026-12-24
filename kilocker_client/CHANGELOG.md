@@ -4,6 +4,22 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-24
+
+### Added
+- An error answer to a request the sidecar sent a second time carries `X-KiLocker-Resent: <first use id>`, as a
+  successful answer already did. Before, a refusal of the second send did not name the first use.
+
+### Changed
+- **Connecting to KiLocker has a limit of 5 s** (`CONNECT_TIMEOUT`; TCP, TLS and KiLocker's `WELCOME` together, the
+  limit `check()` already had). Past it a request ends as `connection_lost` (503, phase `before_head`; safe to
+  re-send), like a refused connection. Before, a host that dropped packets held the request until the system's TCP
+  timeout. The sidecar's own start has the same limit: it exits with `cannot start` instead of waiting.
+
+### Fixed
+- A connection KiLocker closes before `WELCOME` (while it restarts) is reported the same way, `connection_lost`, and by
+  `/healthz` as 503. Before, the local connection closed without an answer.
+
 ## [0.5.4] - 2026-12-05
 
 ### Added
