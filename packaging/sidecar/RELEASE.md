@@ -15,7 +15,7 @@ checked         two clean builds on <machine A> and <machine B> gave these same 
 
 ## How anyone checks it
 
-1. `git clone https://github.com/temptmyblade/kilocker-client` (a full clone, not `--depth 1`: the build
+1. `git clone https://github.com/kilocker/kilocker-client` (a full clone, not `--depth 1`: the build
    time comes from the commit history) and pass the release's commit to `--commit` (only the committed
    tree is built, so local edits make no difference).
 2. With docker and its buildx plugin (amd64 machine; on arm64 add `--wheel-only` for the wheel alone):
