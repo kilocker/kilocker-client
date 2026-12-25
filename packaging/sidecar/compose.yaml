@@ -3,9 +3,11 @@
 # Put the app credentials from the KiLocker console in .env next to this file (never commit it):
 #   KILOCKER_CLIENT_ID=cli_...
 #   KILOCKER_CLIENT_SECRET=cks_...
+#   KILOCKER_UID=1000                     # the user app.key belongs to: what `id -u` prints for whoever makes it
 # and the app key (its private half) in ./app.key, made once with
-#   docker run --rm -v "$PWD:/k" -u "$(id -u)" kilocker-sidecar:0.2.0 --new-app-key /k/app.key
-# which prints the public key to paste into the app's page in the console. Keep app.key out of git.
+#   docker run --rm -v "$PWD:/k" -u "$(id -u)" kilocker-sidecar:0.6.0 --new-app-key /k/app.key
+# which prints the public key to paste into the app's page in the console. Only its owner can read app.key, so the
+# sidecar runs as that user (`user:` below). Keep app.key out of git.
 #
 # The sidecar has no "ports:" on purpose: only services on this compose network reach it.
 # Never publish 8787 to the host or the internet: whoever reaches it can use your grants.
@@ -17,10 +19,12 @@ services:
       KILOCKER_SIDECAR_URL: http://kilocker-sidecar:8787
     depends_on:
       kilocker-sidecar:
-        condition: service_healthy        # the image's HEALTHCHECK: GET /healthz
+        condition: service_started        # not service_healthy: it answers 503 while KiLocker is away, and your gateway
+                                          # should start all the same
 
   kilocker-sidecar:
-    image: kilocker-sidecar:0.2.0
+    image: kilocker-sidecar:0.6.0
+    user: "${KILOCKER_UID:?the owner of app.key: put the output of id -u in .env}"
     restart: unless-stopped
     environment:
       KILOCKER_CLIENT_ID: ${KILOCKER_CLIENT_ID:?set it in .env}

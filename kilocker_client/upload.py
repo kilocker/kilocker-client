@@ -2,13 +2,19 @@
 
     kilocker-upload add    --server https://app.kilocker.com --email you@example.com --connector openai \
                            --pcr0 <published PCR0> [--label NAME] [--hours N] [--key-file PATH]
-                           [--new-authenticator | --seed-file PATH | --code N]
-                           [--host RESOURCE_HOST]   (required for Azure OpenAI: your-resource.openai.azure.com)
-    kilocker-upload rotate --server ... --email ... --key-id key_... --pcr0 <published PCR0> [--key-file PATH]
-                           --seed-file PATH | --code N
-    kilocker-upload approve --server ... --token kot_... --app cli_... --key-id key_... --seed-file PATH | --code N
-                           --pcr0 <published PCR0> [--uses N] [--per-minute N] [--days N] [--max-body-mb N] [--direct]
-                           [--redirect-uri URI --state S]
+                           [--new-authenticator | [--owner own_...] --seed-file PATH | --code N]
+                           [--host HOST [--base /PREFIX]]
+    --host: a provider whose keys each have a host of their own needs it: --connector azure-openai
+    --host your-resource.openai.azure.com, or --connector openai-compatible --host api.example.com for any provider
+    that speaks the OpenAI API (--base: the path its API lives under, if any). The key is only ever sent there.
+    kilocker-upload rotate --server ... --email ... --key-id key_... --connector openai --pcr0 <published PCR0>
+                           [--key-file PATH] [--owner own_...] --seed-file PATH | --code N
+                           [--host HOST [--base /PREFIX]]
+    --connector, --host and --base as the key was stored: the command refuses when the service lists others, because
+    they decide who receives the new key.
+    kilocker-upload approve --server ... --token kot_... --app cli_... [--app-key ed25519:...] --key-id key_...
+                           --seed-file PATH | --code N --pcr0 <published PCR0> [--uses N] [--per-minute N] [--days N] [--max-body-mb N] [--direct]
+                           [--host HOST [--base /PREFIX]] [--redirect-uri URI --state S]
     kilocker-upload verify --server https://app.kilocker.com --pcr0 <PCR0[,PCR0...]> | --pcr0 @kilocker-pcr0.json
     kilocker-upload verify DOCUMENT_FILE --pcr0 ... [--nonce HEX] [--allow-local]
 
@@ -76,9 +82,12 @@ Envelope v1 (the only thing that leaves your machine), base64url without padding
   k      = HKDF-SHA256(shared, salt = epk || upload_key, info = "kilocker-upload/1", 32 bytes)
   ct     = AES-256-GCM(k, iv, the key as UTF-8, aad)
   aad    = "kilocker-upload/1|<connector>|<slot>|<account>|<version>|<owner_key>"
+           and for a key with a host of its own (a provider without fixed hosts)
+           "kilocker-upload/2|<connector>|<slot>|<account>|<version>|<owner_key>|<address>": the host in lower case
+           (own_host), directly followed by the path prefix if there is one: api.example.com/openai
            slot is "new" with version 1 for a new key, else the key id with the next version
            (rotation). The sealed code rebuilds aad from what the service asks it to store, so the
-           service cannot file the key under another provider, account, slot, version or approval method.
+           service cannot file the key under another provider, account, slot, version, approval method or address.
   owner_key, the owner's approval method the key is bound to (required):
            "passkey:<credential id b64u>:<COSE alg -7|-257>:<SPKI DER b64u>"   first key, a new passkey
            "totp:new"                                                        first key, a new authenticator app
@@ -102,15 +111,17 @@ Store proof (required with owner_key "ref:<owner id>", absent on a first key), b
 HTTP (owner endpoints; session cookie from the sign-in link, X-CSRF-Token from upload-key):
   GET  /v1/owner/upload-key?nonce=<32 hex>  -> {kind, attestation (b64url), account, csrf,
                                                 owner: null | {id, kind, credential_id}}
-  GET  /v1/owner/keys                       -> {keys: [{id, label, connector, host, version, hint}]}
-  POST /v1/owner/keys            {connector, label, key_hours, host, envelope[, proof]}
+  GET  /v1/owner/keys                       -> {keys: [{id, label, connector, host, base, version, hint}]}
+  POST /v1/owner/keys            {connector, label, key_hours, host, base, envelope[, proof]}
                                                                            -> {id, version, hint, owner}
-                                 host: the key's resource host, for a provider with one per resource (Azure)
+                                 host: the key's own host, for a provider without fixed ones (Azure's resource
+                                 host, or any host of connector openai-compatible); base: its path prefix, if any
                                  proof: the store proof; left out on the account's first key
                                  owner: {id, kind, new, seed_box (b64url, "totp:new" only)}
   POST /v1/owner/keys/<id>/rotate {key_hours, envelope, proof}             -> {id, version, hint}
   POST /v1/owner/factor/confirm  {box}                                     -> {confirmed: true}
-  POST /v1/owner/grant-terms     {app, key, uses, per_minute, days, max_body_mb, direct} -> {terms}
+  POST /v1/owner/grant-terms     {app, key, uses, per_minute, days, max_body_mb, direct[, base]} -> {terms}
+                                 base: the path prefix the grant is for; left out, the one the key was stored with
   POST /v1/owner/grants          {terms, proof: {kind: "totp", box}[, redirect_uri, state]}
                                                                            -> {grant[, redirect]}
   Every endpoint also takes "Authorization: Bearer kot_…" (an owner token) instead of the session cookie;
@@ -143,11 +154,15 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 # https://docs.aws.amazon.com/enclaves/latest/user/verify-root.html
 AWS_NITRO_ROOT_SHA256 = "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
 LOCAL_MODULE_ID = "kilocker-local-not-attested"
+DEFAULT_DAYS, DEFAULT_BODY_MB = 30, 10          # a grant's length and largest request when approve names none
 ALG = "ECDH-P256+HKDF-SHA256+A256GCM"
 INFO = b"kilocker-upload/1"
 REPLY_INFO = b"kilocker-upload-reply/1"
 _ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 _PCR0 = re.compile(r"^[0-9a-f]{96}\Z")
+# "passkey:…", "totp:new" or "ref:<owner id>"; the id comes from the service, so nothing else may ride in it
+_OWNER_KEY = re.compile(r"^[A-Za-z0-9_:+/=.-]{1,4096}\Z")
+_ADDRESS = re.compile(r"^[a-z0-9.-]{1,253}(?:/[A-Za-z0-9._~-]{1,64}){0,4}\Z")
 # The sealed code re-reads the key policy every 60 s; a reading older than this (at the document's time) means it
 # has stopped re-reading, and the document no longer says what the policy is now.
 MAX_CHECK_AGE = 300
@@ -481,7 +496,17 @@ def key_id(upload_key):
     return hashlib.sha256(upload_key).hexdigest()[:32]
 
 
-def aad(connector, slot, account, version, owner_key):
+def own_host(text):
+    """A key's own host as every side writes it (the envelope is bound to this text): lower case, and only the host
+    when the provider's portal shows the endpoint as a URL. The page does the same (upload.js ownHost)."""
+    v = text.strip().lower()
+    if "://" not in v:
+        return v
+    v = re.split(r"[/?#]", v.split("://", 1)[1])[0]
+    return re.sub(r":[0-9]*\Z", "", v[v.rfind("@") + 1:])
+
+
+def aad(connector, slot, account, version, owner_key, address=None):
     for v in (connector, slot, account):
         if not isinstance(v, str) or not _ID.match(v):
             raise ValueError("connector, slot and account must be short ids")
@@ -489,7 +514,12 @@ def aad(connector, slot, account, version, owner_key):
         raise ValueError('slot is "new" exactly when version is 1')
     if not isinstance(owner_key, str) or not owner_key:
         raise ValueError("a key must name its owner's approval method")
-    return f"kilocker-upload/1|{connector}|{slot}|{account}|{version}|{owner_key}".encode()
+    if not _OWNER_KEY.match(owner_key):
+        raise ValueError(f"{owner_key[:200]!r} is not an approval method")
+    if address is not None and not _ADDRESS.match(address):
+        raise ValueError("the host must be a domain name, like api.example.com, and the prefix a path, like /openai")
+    bound = f"{connector}|{slot}|{account}|{version}|{owner_key}"
+    return (f"kilocker-upload/2|{bound}|{address}" if address else f"kilocker-upload/1|{bound}").encode()
 
 
 def _seal(upload_key, plaintext, aad_bytes, owner_key):
@@ -506,11 +536,13 @@ def _seal(upload_key, plaintext, aad_bytes, owner_key):
     return b64u(json.dumps(env, separators=(",", ":")).encode()), reply
 
 
-def encrypt_key(upload_key, credential, connector, slot, account, version, owner_key):
+def encrypt_key(upload_key, credential, connector, slot, account, version, owner_key, address=None):
     """(envelope string, reply key) for `credential`: readable only by the holder of upload_key's private half,
-    bound to the owner's approval method `owner_key`. The reply key opens what the sealed code returns to
-    this sender only (open_seed)."""
-    return _seal(upload_key, credential.encode("utf-8"), aad(connector, slot, account, version, owner_key), owner_key)
+    bound to the owner's approval method `owner_key` and, for a provider without fixed hosts, to the one `address` the
+    key may be sent to (own_host's form, then the path prefix if there is one). The reply key opens what the sealed code returns to this sender only
+    (open_seed)."""
+    return _seal(upload_key, credential.encode("utf-8"), aad(connector, slot, account, version, owner_key, address),
+                 owner_key)
 
 
 def open_seed(reply, seed_box, account, owner_id):
@@ -655,6 +687,13 @@ def _print_attestation(att, out):
     print(f"  upload key {key_id(att['upload_key']) if att['upload_key'] else 'none'}", file=out)
 
 
+def _count(text):
+    """A limit typed on the command line: a whole number, as the terms write it; blank = left out."""
+    if text and not re.fullmatch(r"[1-9][0-9]{0,9}", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number")
+    return text
+
+
 def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
     ap = argparse.ArgumentParser(prog="kilocker-upload", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -670,22 +709,31 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
         s.add_argument("--code", help="the 6-digit code, instead of --seed-file")
         if name == "approve":
             s.add_argument("--app", required=True)
+            s.add_argument("--app-key", help="the app's public key (ed25519:…), as the platform gives it: then the terms must "
+                                             "name this key, by which the sealed code recognises the app")
             s.add_argument("--key-id", required=True)
-            for n in ("uses", "per-minute", "days", "max-body-mb"):
-                s.add_argument("--" + n, default="")
+            for n, none in (("uses", "no limit"), ("per-minute", "no limit"), ("days", DEFAULT_DAYS), ("max-body-mb", DEFAULT_BODY_MB)):
+                s.add_argument("--" + n, default="", type=_count, help=f"left out: {none}")
             s.add_argument("--direct", action="store_true",
                            help="also let the app's users connect from their own machines (the terms then say "
                                 "direct=yes; on the page this is the box the owner ticks)")
+            s.add_argument("--host", default="", help="the key's own host, if it has one (as for add)")
+            s.add_argument("--base", help="the path prefix the grant is for, as the key was stored (\"\" = none)")
             s.add_argument("--redirect-uri")
             s.add_argument("--state")
             continue
         s.add_argument("--key-file", help="read the key from this file instead of the terminal")
         s.add_argument("--hours", default="", help="hours until a short-term key stops working")
+        s.add_argument("--host", default="", help="the key's own host, for a provider without fixed ones: your "
+                                                  "Azure OpenAI resource, or the host of an OpenAI-compatible API")
+        s.add_argument("--base", default="", help="the path prefix of that API (connector openai-compatible), like "
+                                                  "/openai")
+        s.add_argument("--owner", help="the id of your approval method (own_…), as it was shown when you set it up: a key can "
+                                       "be used by whoever holds the method it is stored under")
+        s.add_argument("--connector", required=True, help="the provider the key is for, like openai; for rotate, the one "
+                                                          "of the key that is replaced")
         if name == "add":
-            s.add_argument("--connector", required=True)
             s.add_argument("--label", default="")
-            s.add_argument("--host", default="", help="the key's own resource host, for a provider that gives "
-                                                      "every resource its own (Azure OpenAI)")
             s.add_argument("--new-authenticator", action="store_true",
                            help="first key of the account: set up an authenticator app to approve grants")
         else:
@@ -709,6 +757,8 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
         return _verify(a, ap, out)
     if not a.email and not a.token:
         ap.error("sign in with --email or --token")
+    if a.base and not (a.host and a.base.startswith("/")):
+        ap.error("--base is a path, like /openai, and goes with --host")
     owner = Owner(a.server)
     if a.token:
         owner.token = a.token
@@ -730,6 +780,10 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
             return _approve(a, owner, j, att, out)
         factor = j.get("owner")
         seed = None
+        if a.owner and (not factor or factor["id"] != a.owner):
+            print(f"REFUSED: the service names {repr(factor['id']) if factor else 'no approval method'} for this account, not "
+                  f"{a.owner!r}. Nothing was sent.", file=out)
+            return 1
         if factor:              # an existing approval method: the key goes under it only with a proof from it
             owner_key = "ref:" + factor["id"]
             print(f"approval method: {'passkey' if factor['kind'] == 'passkey' else 'authenticator app'} "
@@ -741,12 +795,16 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
             ok, seed = _code_source(a, out)
             if not ok:
                 return 1
+            if not a.owner:
+                print("  its id was compared with nothing: --owner compares it", file=out)
         elif a.cmd == "add" and a.new_authenticator:
             owner_key = "totp:new"
         else:
             print("REFUSED: this account has no approval method yet. Add the first key in the console (passkey) or "
                   "pass --new-authenticator. Nothing was sent.", file=out)
             return 1
+        host = own_host(a.host)
+        address = host + a.base if host else None
         if a.cmd == "add":
             slot, version, connector = "new", 1, a.connector
         else:
@@ -754,13 +812,33 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
             if k is None:
                 print(f"REFUSED: no active key {a.key_id} in this account.", file=out)
                 return 1
-            slot, version, connector = k["id"], k["version"] + 1, k["connector"]
+            slot, version, connector = k["id"], k["version"] + 1, a.connector
+            # Where the new key will be sent is the owner's to say, not the service's: a list that names another provider,
+            # or another host for a provider whose host is free, would otherwise be enough to have it encrypted for that.
+            listed = (k["host"] + (k.get("base") or "")) if k.get("host") else None
+            print(f"replacing {k['id']} ({k['label']!r}): provider {k['connector']!r}"
+                  + (f", sent only to {k['host']!r}" if listed else "")
+                  + (f", checked below {k['base']!r}" if listed and k.get("base") else ""), file=out)
+            if k["connector"] != connector:
+                print(f"REFUSED: the service lists this key for {k['connector']!r}, not {connector!r}. Nothing was sent.", file=out)
+                return 1
+            if listed != address:
+                print(f"REFUSED: the service lists this key for {listed or 'a provider with fixed hosts'}. If that is "
+                      f"right, say so with --host{' and --base' if a.base or k.get('base') else ''}. Nothing was sent."
+                      if listed else "REFUSED: this key's provider has fixed hosts; leave --host out. Nothing was sent.",
+                      file=out)
+                return 1
         credential = _read_key(a.key_file)
-        env, reply = encrypt_key(att["upload_key"], credential, connector, slot, j["account"], version, owner_key)
+        try:
+            env, reply = encrypt_key(att["upload_key"], credential, connector, slot, j["account"], version, owner_key,
+                                     address)
+        except ValueError as e:
+            print(f"REFUSED: {e}. Nothing was sent.", file=out)
+            return 1
         credential = None
         if a.cmd == "add":
             path, body = "/v1/owner/keys", {"connector": connector, "label": a.label, "key_hours": a.hours,
-                                            "host": a.host, "envelope": env}
+                                            "host": host, "base": a.base, "envelope": env}
         else:
             path, body = f"/v1/owner/keys/{slot}/rotate", {"key_hours": a.hours, "envelope": env}
         if factor:
@@ -827,6 +905,10 @@ def _verify(a, ap, out):
         for p in problems:
             print(f"  - {p}", file=out)
         return 1
+    if att["kind"] != "nitro":              # --allow-local
+        print("ACCEPTED AS A DEVELOPMENT SERVER (--allow-local): it signed this document itself. Nothing here is proven.",
+              file=out)
+        return 0
     print("VERIFIED: AWS signed this document for the nonce just sent; the running code is a measurement in your "
           "list; the KMS key that wraps stored keys lets only measurements in your list decrypt, as the sealed code "
           "read its policy within the last minutes." if a.server else
@@ -847,12 +929,34 @@ def _approve(a, owner, j, att, out):
         return 1
     st, r = owner.post("/v1/owner/grant-terms", {"app": a.app, "key": a.key_id, "uses": a.uses,
                                                  "per_minute": a.per_minute, "days": a.days,
-                                                 "max_body_mb": a.max_body_mb, "direct": a.direct})
+                                                 "max_body_mb": a.max_body_mb, "direct": a.direct,
+                                                 "base": a.base})
     if st != 200:
         print(f"REFUSED (HTTP {st}): {r.get('error', {}).get('message', r)}", file=out)
         return 1
     terms = r["terms"]
     print("terms to approve:\n  " + "\n  ".join(terms.splitlines()), file=out)
+    # The code signs whatever stands here, so what was asked for must be what came back.
+    got = dict(line.partition("=")[::2] for line in terms.splitlines()[1:])
+    got["days"] = _days(got)
+    want = {"app": a.app, "key": a.key_id, "hosts": own_host(a.host) or "*", "base": a.base or "",
+            "direct": "yes" if a.direct else "no", "uses": a.uses or "unlimited", "per_minute": a.per_minute or "unlimited",
+            "days": a.days or str(DEFAULT_DAYS), "max_body_bytes": str(int(a.max_body_mb or DEFAULT_BODY_MB) * 2 ** 20)}
+    if a.app_key:
+        try:
+            want["app_key"] = hashlib.sha256(unb64u(a.app_key.removeprefix("ed25519:"))).hexdigest()
+        except ValueError:
+            print("REFUSED: --app-key is not a public key (ed25519:…). Nothing was approved.", file=out)
+            return 1
+    else:
+        print("the app's key in these terms (app_key) was compared with nothing: --app-key compares it", file=out)
+    wrong = [k for k, v in want.items() if got.get(k, "") != v]
+    if wrong:
+        print("REFUSED: the service proposed other terms than you asked for: " + ", ".join(
+            f"{k} is {got.get(k, 'missing')!r}, not {want[k]!r}" for k in wrong)
+            + (" (a key with a host of its own needs --host)" if "hosts" in wrong else "") + ". Nothing was approved.",
+            file=out)
+        return 1
 
     def send(code):
         box = encrypt_code(att["upload_key"], code, approve_aad(j["account"], factor["id"], terms))
@@ -868,6 +972,16 @@ def _approve(a, owner, j, att, out):
         return 0
     print(f"REFUSED (HTTP {st}, {r.get('error', {}).get('code')}): {r.get('error', {}).get('message', r)}", file=out)
     return 1
+
+
+def _days(terms):
+    """The length of the terms in whole days, as text; None when it is not one."""
+    try:
+        start, end = (dt.datetime.strptime(terms[k], "%Y-%m-%dT%H:%M:%SZ") for k in ("created", "ends"))
+    except (KeyError, ValueError):
+        return None
+    days, rest = divmod((end - start).total_seconds(), 86400)
+    return str(int(days)) if rest == 0 else None
 
 
 def _code_source(a, out):

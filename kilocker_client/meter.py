@@ -22,11 +22,12 @@ import shutil
 import ssl
 import stat
 import tempfile
+import time
 
 from cryptography.hazmat.primitives import hpke
 
 from . import wire
-from .net import keepalive
+from .net import OneAttempt, keepalive
 from .tls import ResponseReader
 
 log = logging.getLogger("kilocker.meter")
@@ -37,6 +38,7 @@ RETAIN_MAX = 64 * 1024 * 1024     # server bytes kept per connection; above → 
 RELEASE_TIMEOUT = 60.0            # seconds the client keeps asking M_RELEASE while the meter says "pending"
 RELEASE_RETRY = 0.5               # seconds between M_RELEASE asks while pending
 METER_TIMEOUT = 30.0              # seconds for any one meter answer
+METER_OPEN = 10.0                 # for the first one on a connection, reaching the meter included: a part of setting it up
 RESULTS_KEPT = 200                # recent check results kept in memory (bounded)
 
 
@@ -171,56 +173,101 @@ class MeterError(Exception):
         self.code, self.message, self.fatal = code, message, fatal
 
 
+class _Line:
+    """One TLS connection to the meter and the streams on it."""
+
+    def __init__(self, reader, writer):
+        self.writer, self.pulse, self.queues = writer, wire.Pulse(reader), {}
+        self.over = None                # why it ended; None while it lives
+        self._task = asyncio.create_task(self._read())
+
+    async def _read(self):
+        why = "this client closed the link to the meter"
+        try:
+            while True:
+                sid, op, obj, payload = await wire.read_frame(self.pulse)
+                q = self.queues.get(sid)
+                if q is not None:
+                    q.put_nowait((op, obj, payload))
+        except asyncio.IncompleteReadError:
+            why = "the meter closed the link"
+        except Exception as e:
+            why = f"the link to the meter broke: {e}"
+        finally:
+            self.end(why)
+
+    def end(self, why):
+        if self.over is None:
+            self.over = why
+            for q in self.queues.values():
+                q.put_nowait((None, {"code": "meter_lost", "message": why}, b""))
+            self.writer.close()
+            self._task.cancel()
+
+
 class MeterLink:
-    """One TLS connection to a meter, multiplexed by stream id (the delegated connection's id)."""
+    """The way to a meter: a TLS connection, multiplexed by stream id (the delegated connection's id). When an answer is late and
+    nothing else came either, the meter may be slow or gone: nothing asks it, so from here that looks the same. Then the
+    connection gets nothing new, and the next stream makes another one. What is on its way there stays on it, until it is done or
+    its own limits end it: a slow answer to one call must not cost another its own."""
 
     def __init__(self, host, port, ca=None):
         self.host, self.port, self.ca = host, port, ca
-        self._writer = None
-        self._queues = {}
-        self._lock = asyncio.Lock()
-        self._task = None
+        self._line = self._tls = None       # _line: the connection for whatever is new
+        self._streams = {}                  # stream -> [its queue, the connection it is on (None before its first question)]
+        self._attempt = OneAttempt(self._connect)
 
-    async def connect(self):
-        async with self._lock:
-            if self._writer is not None and not self._writer.is_closing():
-                return
-            ctx = ssl.create_default_context(cafile=self.ca) if self.ca else ssl.create_default_context()
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            r, w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port, ssl=ctx,
-                                                                  server_hostname=self.host), METER_TIMEOUT)
-            keepalive(w)
-            self._writer = w
-            self._task = asyncio.create_task(self._read_loop(r))
-
-    async def _read_loop(self, reader):
-        try:
-            while True:
-                sid, op, obj, payload = await wire.read_frame(reader)
-                q = self._queues.get(sid)
-                if q is not None:
-                    q.put_nowait((op, obj, payload))
-        except Exception as e:
-            for q in self._queues.values():
-                q.put_nowait((None, {"code": "meter_lost", "message": str(e)}, b""))
-        finally:
-            self._writer = None
+    async def _connect(self):
+        if self._tls is None:
+            self._tls = ssl.create_default_context(cafile=self.ca)
+            self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        async with asyncio.timeout(METER_OPEN):
+            r, w = await asyncio.open_connection(self.host, self.port, ssl=self._tls, server_hostname=self.host)
+        keepalive(w)
+        self._line = _Line(r, w)
 
     def stream(self, sid):
-        self._queues[sid] = asyncio.Queue()
+        self._streams[sid] = [asyncio.Queue(), None]
 
     def forget(self, sid):
-        self._queues.pop(sid, None)
+        _, line = self._streams.pop(sid, (None, None))
+        if line is not None:
+            line.queues.pop(sid, None)
+            if not line.queues and line is not self._line:
+                line.end("nothing is left on it")
+
+    def lost(self, sid):
+        """May no other request begin on this stream? Its connection has ended or answers late, and between two requests the
+        meter has nothing to say on a stream except that."""
+        queue, line = self._streams.get(sid, (None, None))
+        return line is None or line is not self._line or line.over is not None or not queue.empty()
 
     async def send(self, sid, op, obj=None, *parts):
-        if self._writer is None:
-            await self.connect()
-        self._writer.write(wire.encode(sid, op, obj, *parts))
-        await self._writer.drain()
+        stream = self._streams[sid]
+        if stream[1] is None:
+            if self._line is None or self._line.over is not None:
+                await self._attempt.wait(METER_OPEN)
+            if self._line is None:
+                raise MeterError("meter_lost", "the link to the meter was given up at once")
+            stream[1] = self._line
+            self._line.queues[sid] = stream[0]
+        line = stream[1]
+        if line.over is not None:
+            raise MeterError("meter_lost", line.over)
+        line.writer.write(wire.encode(sid, op, obj, *parts))
+        await line.writer.drain()
 
-    async def ask(self, sid, op, obj=None, *parts, expect):
-        await self.send(sid, op, obj, *parts)
-        rop, robj, payload = await asyncio.wait_for(self._queues[sid].get(), METER_TIMEOUT)
+    async def ask(self, sid, op, obj=None, *parts, expect, seconds=None):
+        stream, asked = self._streams[sid], time.monotonic()
+        try:
+            async with asyncio.timeout(seconds or METER_TIMEOUT):
+                await self.send(sid, op, obj, *parts)
+                rop, robj, payload = await stream[0].get()
+        except TimeoutError:
+            line = stream[1]
+            if line is not None and line is self._line and line.pulse.at < asked:
+                self._line = None
+            raise
         if rop == wire.ERROR or rop is None:
             raise MeterError(robj.get("code", "meter_error"), robj.get("message", ""),
                              fatal=rop is None or robj.get("fatal") is not False)
@@ -229,10 +276,9 @@ class MeterLink:
         return robj, payload
 
     async def close(self):
-        if self._writer is not None:
-            self._writer.close()
-        if self._task:
-            self._task.cancel()
+        self._attempt.cancel()
+        for line in {self._line, *(line for _, line in self._streams.values())} - {None}:
+            line.end("this client closed the link to the meter")
 
 
 class MeteredReader:
@@ -244,9 +290,9 @@ class MeteredReader:
         self.peer_requested_update = False
         self._plain = collections.deque()
 
-    async def feed(self, data):
+    async def feed(self, data, seconds=None):
         self.retained.add_wire(data)
-        obj, payload = await self.link.ask(self.sid, wire.M_DATA, {}, data, expect=wire.M_PLAIN)
+        obj, payload = await self.link.ask(self.sid, wire.M_DATA, {}, data, expect=wire.M_PLAIN, seconds=seconds)
         lens = obj.get("recs", [])
         if not isinstance(lens, list) or sum(lens) != len(payload) or any(
                 not isinstance(n, int) or n < 0 for n in lens):
@@ -281,11 +327,11 @@ class Checks:
             log.info("response check %s conn=%s host=%s: %s", result, conn, host, reason)
 
 
-async def release_and_check(link, sid, conn, host, suite, rx_seq, retained, checks, timeout=RELEASE_TIMEOUT):
+async def release_and_check(link, sid, conn, host, suite, rx_seq, retained, checks, timeout=None):
     """After the connection is closed: M_RELEASE until the meter answers (or refuses / times out), then compare.
     suite and rx_seq come from KiLocker's READY; only rx_secret is taken from the meter."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + (timeout or RELEASE_TIMEOUT)
     try:
         while True:
             try:

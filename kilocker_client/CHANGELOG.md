@@ -4,6 +4,87 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-25
+
+### Fixed
+- **Bytes a provider sent behind the end of its answer were passed on**, and the next request on the same local connection,
+  another caller's to another provider, got them as its answer. Now nothing behind the end is handed on, and that
+  provider's connection is not used again. A response head that can be read in two ways (a length beside
+  `Transfer-Encoding`, lines that are no headers) is the last on your connection, which the sidecar then closes; a line of
+  the chunked framing that another library could read differently ends the answer. Tried with httpx, aiohttp, requests, the
+  OpenAI SDK and Node.js.
+  **Upgrade for this alone** if one sidecar serves several providers.
+- **A provider that broke off an answer left the caller waiting** for its own timeout. Your connection now ends at once, as
+  it would without the sidecar. In the SDK `Response.read()` raises `provider_closed` instead of returning half an answer.
+- **Under a steady stream of calls the sidecar did not find its way back** when KiLocker could not be reached for more than about
+  five seconds: each attempt to connect ended with the time of the call that had begun it, and the next call had next to none
+  left. Now one attempt serves every call that needs the link and does not end with any of them; if KiLocker refuses the sign-in,
+  every call says so. **0.5.x has this fault: if calls keep ending as `connection_lost` although KiLocker is back, restart the
+  sidecar.**
+- **Nothing waits without a limit any more.** A provider that has not done its part of the connection within 20 seconds ends the
+  call as `provider_unreachable` or `handshake_failed`; one that takes nothing at all of a request body for 60 seconds as
+  `provider_timeout`, however slow a line may be. A caller that leaves while the connection is being set up releases it.
+- **A KiLocker that goes silent without closing the connection** (its machine is gone, a firewall forgot the flow) is noticed
+  within 15 seconds without a single byte from it (60 while a large body for a provider that speaks only AES-GCM is on its
+  way up), also when your callers give up sooner: the calls end as `connection_lost`, the link is dropped, and the next call
+  does not wait again. Callers used to wait one or two minutes and then got no HTTP answer. A health check (`/healthz`) says
+  after five seconds that no answer comes, and no longer drops the link that other calls are waiting on.
+- A link lost while a request body was on its way was reported as `before_head`, or as the provider's failure; it is
+  `connection_lost`, `after_head`, and the answer names the use.
+- **A refused `HEAD` request was answered with a body**, which the next answer on that connection then seemed to begin with:
+  behind a gateway, another customer's call was lost although it had run.
+- **Ticket mode: a response meter that is gone** is called `meter_unavailable` within 10 seconds, connecting included, and the
+  next call goes over a new link. When the meter is only slow over one call, no other call loses its answer. A connection
+  whose meter was restarted is not used again: the request ran, and its answer could not be read.
+- A provider with several addresses: a dead one costs 0.3 seconds, not the two minutes the system waits. The next address is
+  tried side by side.
+- **One provider in trouble no longer stops the others.** Connections that are being set up to one host take at most a quarter
+  of the link's 256; the next ones wait. Names are looked up on threads of their own, one lookup for a name at a time, and
+  no longer than 11 seconds (the system asks a second time after five).
+- Idle connections to providers are closed after 30 seconds. They used to stay for the life of the sidecar when nobody asked
+  for the same grant and host again; hundreds of grants used one after the other ran into the limit of 256 per link.
+- A TLS alert, a reset during the handshake or an answer that is not HTTP ended your connection without a word. Every
+  failure now has a status, `X-KiLocker-Error` and, when the request may have run, `X-KiLocker-Use`.
+- A kept connection that the provider had reset was used again, and the request reported as one that may have run.
+- Headers of a provider whose name begins with `X-KiLocker-` are taken out: only KiLocker speaks under these names.
+- `Expect: 100-continue` is answered (curl waited a second for each large body).
+- An answer that was complete stands when the provider then ends the connection with `user_canceled` (Java does).
+- `kilocker-upload verify --allow-local` no longer says that AWS signed what a development server signed itself.
+- The compose and Kubernetes examples could not read the app key, and kept a gateway from starting while KiLocker is away.
+
+### Changed
+- **A redirect of a provider that your connect link named arrives without `Location`** (also `URI`, `Refresh`): your HTTP
+  library would follow it from your machine, without the key, to wherever that provider wants, an internal address
+  included. Redirects of the providers on KiLocker's list are passed on.
+- The sidecar listens at once, also when KiLocker cannot be reached or has no room for another link at the moment: calls get
+  `503 connection_lost` (or `429 rate_limited`) until it can, and it can be stopped from the first moment, also while a
+  provider's name is being looked up. Wrong credentials still end it.
+- **The platform's sidecar connects to public addresses only.** In app mode a provider's name is looked up once, and
+  unless every address it has is public (not private, loopback, link-local, shared or multicast) the request ends as
+  `provider_unreachable` (502, phase `before_head`) and nothing is connected to; the connection goes to an address that
+  was looked at. **If you reach a provider on a private address on purpose** (a cloud's private endpoint, a resolver
+  that answers with addresses of its own), name it when you start the sidecar: `--connect HOST=ADDR:PORT`, or
+  `--connect HOST=HOST:443` to keep looking its name up. In the SDK: `open(…, connect_host=…)`. Ticket mode is unchanged.
+- **`kilocker-upload` binds a key that has a host of its own to that host**: `add --host` for Azure OpenAI needs this
+  version from now on. It also looks at the id of your approval method, which comes from the service, before it binds
+  anything to it.
+- **`kilocker-upload rotate` needs `--connector`**, the provider of the key that is replaced (and `--host` / `--base` for a
+  key that has a host of its own). The command refuses, before it reads the new key, when the service lists another
+  provider or address: they decide who receives the key. Before, it took the provider from the service's list.
+- **`kilocker-upload approve` signs only the terms you asked for**: app, key, hosts, prefix, `direct`, uses, uses per
+  minute, length and largest request must be what you typed, or the defaults (no limit, no limit, 30 days, 10 MiB) for
+  what you left out. A key with a host of its own needs `--host` (and `--base`). New: `--app-key ed25519:…` compares the
+  app's public key as well. Before, it signed the terms the service returned.
+- A provider that puts anything behind a TLS KeyUpdate in the same record is refused, as RFC 8446 (5.1) asks.
+
+### Added
+- `kilocker-upload add` / `rotate --owner own_…`: the key is sent only when the account's approval method is the one you
+  set up (its id was printed then).
+- Providers whose host the connect link names (connector `openai-compatible`: any provider that speaks the OpenAI API).
+  `connect.user_params(…, host=…, base=…, provider_name=…)` signs the link for them (`kilocker-user/2`) and returns
+  these parameters with the rest; links without a host are signed as before. `kilocker-upload add --connector
+  openai-compatible --host HOST [--base /PREFIX]`.
+
 ## [0.5.5] - 2026-12-24
 
 ### Added

@@ -10,7 +10,7 @@
 # the pod can reach it, and there is no Service for it. Your gateway calls
 #   http://127.0.0.1:8787/<grant>/<provider host>/<path>
 # It runs as a native sidecar (an init container with restartPolicy: Always, Kubernetes 1.29+): it is
-# up and healthy before the gateway starts and stops after it. On older clusters, move it into
+# up before the gateway starts and stops after it. On older clusters, move it into
 # `containers:` and drop `restartPolicy`.
 # Probes call /healthz from inside the container (it listens on loopback, so an httpGet probe to the
 # pod IP could not reach it): 200 when KiLocker is reachable, 503 otherwise. The readiness probe takes
@@ -28,18 +28,20 @@ spec:
     metadata:
       labels: {app: gateway}
     spec:
+      securityContext:
+        fsGroup: 10001                      # the image's user: it reads the app key through this group
       initContainers:
         - name: kilocker-sidecar
-          image: registry.example.com/kilocker-sidecar:0.2.0   # your private registry
+          image: registry.example.com/kilocker-sidecar:0.6.0   # your private registry
           restartPolicy: Always
           env:
             - {name: KILOCKER_LISTEN, value: "127.0.0.1:8787"}
             - {name: KILOCKER_APP_KEY_FILE, value: /var/run/kilocker/app.key}
           envFrom:
             - secretRef: {name: kilocker-client}
-          startupProbe:
+          startupProbe:                     # any answer, a 503 too: the gateway may start while KiLocker is away
             exec:
-              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=12)"]
+              command: ["python", "-c", "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8787, timeout=12); c.request('GET', '/healthz'); c.getresponse()"]
             timeoutSeconds: 15
             periodSeconds: 2
             failureThreshold: 30
@@ -49,9 +51,9 @@ spec:
             timeoutSeconds: 15
             periodSeconds: 10
             failureThreshold: 3
-          livenessProbe:
+          livenessProbe:                    # the same: a restart does not bring KiLocker back, and ends running calls
             exec:
-              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=12)"]
+              command: ["python", "-c", "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8787, timeout=12); c.request('GET', '/healthz'); c.getresponse()"]
             timeoutSeconds: 15
             periodSeconds: 30
             failureThreshold: 4
@@ -64,7 +66,7 @@ spec:
             capabilities: {drop: ["ALL"]}
       volumes:
         - name: kilocker-app-key
-          secret: {secretName: kilocker-app-key, defaultMode: 0400}
+          secret: {secretName: kilocker-app-key, defaultMode: 0440}      # with fsGroup above
       containers:
         - name: gateway
           image: registry.example.com/your-gateway:latest

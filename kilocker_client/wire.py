@@ -1,6 +1,8 @@
 """Frames of the delegation protocol between L (this client) and C (KiLocker's sealed code)."""
+import asyncio
 import json
 import struct
+import time
 
 MAX_FRAME = 4 * 1024 * 1024
 
@@ -25,9 +27,28 @@ def encode(stream, op, obj=None, *parts):
     j = json.dumps(obj, separators=(",", ":")).encode()
     payload = b"".join(parts)
     n = 4 + 1 + 2 + len(j) + len(payload)
-    if n > MAX_FRAME:
+    if n > MAX_FRAME or len(j) > 0xffff:
         raise WireError("frame too large")
     return struct.pack("!IIBH", n, stream, op, len(j)) + j + payload
+
+
+class Pulse:
+    """The reading side of a link, and when bytes last came in (`at`, time.monotonic). It counts pieces, not frames: one of a
+    megabyte takes a while on a slow line. `asked`: when the other side was last asked whether it is there (PING)."""
+
+    def __init__(self, reader):
+        self.reader, self.at, self.asked = reader, time.monotonic(), 0.0
+        self.why = None         # why this side gave the link up
+
+    async def readexactly(self, n):
+        out = bytearray()
+        while len(out) < n:
+            piece = await self.reader.read(n - len(out))
+            if not piece:
+                raise asyncio.IncompleteReadError(bytes(out), n)
+            out += piece
+            self.at = time.monotonic()
+        return bytes(out)
 
 
 def split_parts(obj, payload):
@@ -44,6 +65,11 @@ def split_parts(obj, payload):
 
 async def read_frame(reader):
     """Returns (stream, op, obj, payload). Raises asyncio.IncompleteReadError at EOF."""
+    return (await read_sized(reader))[1:]
+
+
+async def read_sized(reader):
+    """The same behind the length of the frame's JSON: once it is read, it takes far more memory than it had bytes."""
     n = struct.unpack("!I", await reader.readexactly(4))[0]
     if not 7 <= n <= MAX_FRAME:
         raise WireError("bad frame length")
@@ -53,8 +79,8 @@ async def read_frame(reader):
         raise WireError("bad JSON length")
     try:
         obj = json.loads(body[7:7 + jl]) if jl else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         raise WireError("bad JSON")
     if not isinstance(obj, dict):
         raise WireError("JSON must be an object")
-    return stream, op, obj, body[7 + jl:]
+    return jl, stream, op, obj, body[7 + jl:]

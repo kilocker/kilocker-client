@@ -13,8 +13,9 @@
 # and the config's created time are that same time.
 #
 # Run beside the gateway; it must only be reachable by the gateway, never published to the internet:
-#   docker run -e KILOCKER_CLIENT_ID -e KILOCKER_CLIENT_SECRET -e KILOCKER_APP_KEY_FILE=/k/app.key \
-#              -v /secure/app.key:/k/app.key:ro kilocker-sidecar:<version>
+#   docker run --user "$(stat -c %u /secure/app.key)" -e KILOCKER_CLIENT_ID -e KILOCKER_CLIENT_SECRET \
+#              -e KILOCKER_APP_KEY_FILE=/k/app.key -v /secure/app.key:/k/app.key:ro kilocker-sidecar:<version>
+# (--user: only its owner can read app.key; the image's own user is 10001)
 ARG BASE=python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 
 # The wheel is pure Python: built on the build machine's own platform, the same bytes on any of them.

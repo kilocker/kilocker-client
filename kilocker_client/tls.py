@@ -94,7 +94,7 @@ class ResponseReader:
             del self.buf[:5 + n]
             if header[0] == CT_CCS:
                 continue
-            if header[0] == CT_ALERT:       # plaintext alert (should not happen after the handshake)
+            if header[0] == CT_ALERT and len(body) == 2:       # plaintext alert (should not happen after the handshake)
                 raise TLSAlert(body[0], body[1])
             nonce = (int.from_bytes(self.iv, "big") ^ self.seq).to_bytes(12, "big")
             inner = self.cipher.decrypt(nonce, body, header)
@@ -106,9 +106,13 @@ class ResponseReader:
             if ctype == CT_APPLICATION_DATA:
                 yield pt
             elif ctype == CT_ALERT:
+                if len(pt) != 2:
+                    raise ValueError("a malformed TLS alert")
                 if pt[1] == 0:
                     self.closed = True
                     return
+                if pt[1] == 90:         # user_canceled: a close_notify follows (RFC 8446 6.1), what came before stands
+                    continue
                 raise TLSAlert(pt[0], pt[1])
             elif ctype == CT_HANDSHAKE:
                 self._handshake(pt)
@@ -119,7 +123,9 @@ class ResponseReader:
             t, n = data[off], int.from_bytes(data[off + 1:off + 4], "big")
             body = data[off + 4:off + 4 + n]
             off += 4 + n
-            if t == 24:                         # KeyUpdate from the server
+            if t == 24:                         # KeyUpdate from the server: the last thing in its record (RFC 8446 5.1)
+                if off < len(data):
+                    raise ValueError("data after a KeyUpdate in the same record")
                 self._set_secret(_expand_label(self.hash_name, self.secret, b"traffic upd", self.hash_len))
                 self.seq = 0
                 if body and body[0] == 1:
