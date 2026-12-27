@@ -4,6 +4,18 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-27
+
+### Security
+- **The list of public authorities by which the sidecar recognises a provider is renewed** (certifi 2026.11.20, was 2026.7.22). The
+  old one still held a root that browsers withdrew in October 2026: the keys of authorities below it can be worked out by anybody
+  (CVE-2026-144304, CVE-2026-111943). KiLocker's sealed code makes the same check before a key is used, with the renewed list
+  since 2026-12-27, so your users' keys are covered with an older sidecar too. Installed with pip, the package now asks for certifi
+  2026.11.20 or later.
+
+### Changed
+- The container image is built on the base of 2026-12-19: the same Python, Debian's security updates.
+
 ## [0.6.0] - 2026-12-25
 
 ### Fixed

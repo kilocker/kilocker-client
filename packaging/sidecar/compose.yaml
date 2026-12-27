@@ -5,7 +5,7 @@
 #   KILOCKER_CLIENT_SECRET=cks_...
 #   KILOCKER_UID=1000                     # the user app.key belongs to: what `id -u` prints for whoever makes it
 # and the app key (its private half) in ./app.key, made once with
-#   docker run --rm -v "$PWD:/k" -u "$(id -u)" kilocker-sidecar:0.6.0 --new-app-key /k/app.key
+#   docker run --rm -v "$PWD:/k" -u "$(id -u)" kilocker-sidecar:0.6.1 --new-app-key /k/app.key
 # which prints the public key to paste into the app's page in the console. Only its owner can read app.key, so the
 # sidecar runs as that user (`user:` below). Keep app.key out of git.
 #
@@ -23,7 +23,7 @@ services:
                                           # should start all the same
 
   kilocker-sidecar:
-    image: kilocker-sidecar:0.6.0
+    image: kilocker-sidecar:0.6.1
     user: "${KILOCKER_UID:?the owner of app.key: put the output of id -u in .env}"
     restart: unless-stopped
     environment:
