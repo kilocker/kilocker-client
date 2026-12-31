@@ -49,6 +49,18 @@
       "from": "2026-12-27",
       "until": null,
       "note": "Sealed code update: the list of public certificate authorities by which the code recognises a provider is renewed; it no longer holds one that browsers withdrew in October 2026. AWS KMS is recognised by Amazon's own root certificates only. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "5b1aa0904f8d0eea5ab48fee403723b0639d9eb0d146021f7ce379e4b7dddc69e098e15cc33c296a15fba5eef114d2d6",
+      "from": "2026-12-31",
+      "until": null,
+      "note": "Used once, while stored keys move to a new AWS KMS key: inside the enclave it opens each record and seals it again under the new key. It has no other function and never answers a customer. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "33424175cf9ca8a96b4937cd2b423df179fb839ef9c168b438458fdea70ac09d6c4cb70def4ac37a521383b3d860a5b2",
+      "from": "2026-12-31",
+      "until": null,
+      "note": "Sealed code update, for the new AWS KMS key. Published ahead: it answers customers once the stored keys have moved. Built from the same source in testing and in production, with the same measurement."
     }
   ]
 }
