@@ -39,6 +39,7 @@ SIG_SCHEMES = {
     0x0804: ("rsa_pss", hashes.SHA256, None), 0x0805: ("rsa_pss", hashes.SHA384, None),
     0x0806: ("rsa_pss", hashes.SHA512, None), 0x0807: ("ed25519", None, None),
 }
+MAX_CHAIN = 10          # certificates a server may send: real ones send 2 to 5
 
 
 class CheckError(Exception):
@@ -123,16 +124,25 @@ def _server_hello(msg):
 
 
 def _cert_list(body):
-    off = 1 + body[0]
-    end = off + 3 + int.from_bytes(body[off:off + 3], "big")
-    off += 3
+    """The DER certificates of a Certificate message (RFC 8446 4.4.2). Every length in it is held against what is there before
+    anything is read or counted by it: whoever is on the way to the provider can write it."""
+    def vector(at, width, end):
+        start = at + width
+        stop = start + int.from_bytes(body[at:start], "big")
+        if start > end or stop > end:
+            raise CheckError("the server's certificate message is cut short")
+        return start, stop
+
+    off, end = vector(vector(0, 1, len(body))[1], 3, len(body))
+    if end != len(body):
+        raise CheckError("the server's certificate message has bytes behind its list")
     ders = []
     while off < end:
-        n = int.from_bytes(body[off:off + 3], "big")
-        off += 3
-        ders.append(body[off:off + n])
-        off += n
-        off += 2 + int.from_bytes(body[off:off + 2], "big")
+        start, stop = vector(off, 3, end)
+        if start == stop or len(ders) == MAX_CHAIN:
+            raise CheckError(f"the server sent an empty certificate, or more than {MAX_CHAIN}")
+        ders.append(body[start:stop])
+        off = vector(stop, 2, end)[1]               # behind this certificate's extensions
     return ders
 
 

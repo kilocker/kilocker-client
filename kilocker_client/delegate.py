@@ -786,7 +786,7 @@ class DelegatedConnection:
                 await self._sent()
                 i += len(lens)
             await self._sent()
-            self._keep_alive = keep_alive
+            self._keep_alive = keep_alive and head.get("keep_alive") is not False       # a request with a body is the last
             resp = Response(self, method, use_id)
             try:
                 await asyncio.wait_for(resp._read_head(), head_timeout)

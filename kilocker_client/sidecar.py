@@ -77,6 +77,10 @@ STATUS = {"grant_not_found": 403, "grant_revoked": 403, "grant_expired": 403, "g
           "ticket_expired": 403, "ticket_revoked": 403, "ticket_exhausted": 403, "ticket_not_allowed": 403,
           "permit_invalid": 403, "permit_refused": 403, "bad_request": 400}
 IDLE_MAX = 30.0             # seconds a connection to a provider is kept for the next request
+# The same for one that carried no request yet: several providers close such a connection after 15 s, to the tenth of a second
+# (measured 2026-12-31), and a request that meets that moment is lost.
+SPARE_MAX = 10.0
+SPARE_AFTER = 0.1           # seconds a call has its connection before the next one is opened: a burst of calls goes first
 TIDY_EVERY = 5.0            # seconds between two looks for idle connections that are over
 # Ticket mode: how long a request is carried on after its local client left. KiLocker's own limit for a response
 # in flight (`response_open_seconds`): nothing is carried longer than KiLocker keeps it open.
@@ -165,6 +169,16 @@ async def read_request(reader, writer=None):
     return method, target, headers, low, body, keep
 
 
+class Ahead:
+    """What is being opened for the next calls to one (grant, host). A request with a body is the last on its
+    connection, so each such call opens the connection for the next one while it waits for its own answer."""
+
+    def __init__(self):
+        self.calls = 0          # calls with a body that are going on
+        self.opening = set()    # tasks: each ends with a connection in the pool, or without one
+        self.hoping = 0         # calls that wait for one of these
+
+
 class Sidecar:
     def __init__(self, kl, connect_map=None, head_timeout=600.0):
         self.kl = kl
@@ -173,19 +187,30 @@ class Sidecar:
         self.idle = {}                           # (grant, host) -> [DelegatedConnection], the last used at the end
         self._tidier = None
         self._gates = {}                         # host -> [semaphore, how many use it] (_set_up)
+        self._ahead = {}                         # (grant, host) -> Ahead
+
+    def _most(self):
+        """KiLocker takes so many streams on a link; an idle connection is one of them. The longest idle makes room, a
+        little before the last one is taken: closing takes a moment on the other side."""
+        most = (self.kl.welcome or {}).get("max_streams", 256)
+        return most - min(8, most // 8)
+
+    @staticmethod
+    def _old(c):
+        return time.monotonic() - c.idle_since >= (IDLE_MAX if c.requests else SPARE_MAX)
 
     async def _conn(self, grant, host, fresh=False):
-        while not fresh and (c := self._take(grant, host)) is not None:
-            if time.monotonic() - c.idle_since < IDLE_MAX and await c.idle_ok():
-                return c, True
-            await c.close()
         came = time.monotonic()
+        while not fresh:
+            if (c := self._take(grant, host)) is not None:
+                if not self._old(c) and await c.idle_ok():
+                    return c, True
+                await c.close()
+            elif not await self._next_comes((grant, host)):
+                break
         while True:
             await self.kl.up()              # everybody together, before they stand in line: there they wait for the provider only
-            # KiLocker takes so many streams on a link; an idle connection is one of them. The longest idle makes room, a
-            # little before the last one is taken: closing takes a moment on the other side.
-            most = (self.kl.welcome or {}).get("max_streams", 256)
-            most -= min(8, most // 8)
+            most = self._most()
             async with self._set_up(host, max(1, most // 4), came + OPEN_TIMEOUT - time.monotonic()):
                 if not self.kl.linked:      # KiLocker went away meanwhile
                     continue
@@ -194,6 +219,43 @@ class Sidecar:
                     await self._take(*grant_host, oldest=True).close()
                 ch, port = self.connect_map.get(host, (None, 443))
                 return await self.kl.open(grant, host, port=port, connect_host=ch, waited=time.monotonic() - came), False
+
+    async def _next_comes(self, key):
+        """Wait for a connection that is being opened for the next call, if nobody else does: it began before ours would."""
+        a = self._ahead.get(key)
+        if a is None or len(a.opening) <= a.hoping:
+            return False
+        a.hoping += 1
+        try:
+            await asyncio.wait(a.opening, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            a.hoping -= 1
+            self._forget(key)
+        return True
+
+    def _forget(self, key):
+        a = self._ahead.get(key)
+        if a and not (a.calls or a.opening or a.hoping):
+            del self._ahead[key]
+
+    def _open_next(self, key):
+        """Open a connection for the next call, unless as many are there, or coming, as calls are going on. In ticket mode one
+        of the ticket's streams stays free, on a full link a quarter of them: for a call to somewhere else."""
+        a, room = self._ahead.get(key), self.kl.ticket.max_streams - 1 if self.kl.ticket else self._most() * 3 // 4
+        if a is None or self.kl.streams >= room:
+            return
+        if sum(not self._old(c) for c in self.idle.get(key, ())) + len(a.opening) - a.hoping < a.calls:
+            t = asyncio.create_task(self._opened_ahead(key))
+            a.opening.add(t)
+            t.add_done_callback(lambda t: (a.opening.discard(t), self._forget(key)))
+
+    async def _opened_ahead(self, key):
+        try:
+            c, _ = await self._conn(*key, fresh=True)
+        except KiLockerError as e:          # the next call opens its own, and says so if that fails too
+            log.info("no connection ahead to %s: %s", key[1], e.code)
+        else:
+            self._release(*key, c)
 
     @contextlib.asynccontextmanager
     async def _set_up(self, host, most, seconds):
@@ -240,7 +302,7 @@ class Sidecar:
             try:
                 over = []                   # all of them leave their pools before anything is waited for
                 for key, pool in list(self.idle.items()):
-                    over += (gone := [c for c in pool if time.monotonic() - c.idle_since >= IDLE_MAX or c.over()])
+                    over += (gone := [c for c in pool if self._old(c) or c.over()])
                     pool[:] = [c for c in pool if c not in gone]
                     if not pool:
                         del self.idle[key]
@@ -280,6 +342,18 @@ class Sidecar:
             return True
         grant, host = parts[1], parts[2].lower()
         path = "/" + (parts[3] if len(parts) > 3 else "")
+        if not body:
+            return await self._call(local, method, grant, host, path, headers, low, body)
+        ahead = self._ahead.setdefault((grant, host), Ahead())
+        ahead.calls += 1
+        try:
+            return await self._call(local, method, grant, host, path, headers, low, body)
+        finally:
+            ahead.calls -= 1
+            self._forget((grant, host))
+
+    async def _call(self, local, method, grant, host, path, headers, low, body):
+        writer = local.writer
         fwd = [(k, v) for k, v in headers if k.lower() not in DROP and not k.lower().startswith("x-kilocker-")]
         request_id = low.get("x-kilocker-request-id") or low.get("x-request-id") or uuid.uuid4().hex
         try:
@@ -299,6 +373,8 @@ class Sidecar:
                 # (ticket mode: open() has its own limit, and nothing was sent yet; give_up asks before anything is)
                 opening = self._conn(grant, host, fresh=tries == 2)
                 c, reused = await (opening if carry else self._while_client_there(local, opening))
+                if body:
+                    asyncio.get_running_loop().call_later(SPARE_AFTER, self._open_next, (grant, host))
                 resp = await self._while_client_there(local, c.request(
                     method, path, fwd, body, request_id=request_id, attempt=attempt, keep_alive=True,
                     head_timeout=self.head_timeout, give_up=give_up), carry)
@@ -385,6 +461,8 @@ class Sidecar:
             await c.close()
             return False
         self._release(grant, host, c)
+        if body:
+            self._open_next((grant, host))
         # A response delimited by the provider closing the connection must reach the
         # local client the same way: close our side too. And one whose head can be read in two ways is the last on it.
         return parser._mode != "close" and parser.plain

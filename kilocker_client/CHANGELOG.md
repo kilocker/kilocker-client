@@ -4,6 +4,20 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-31
+
+### Added
+- **The connection for the next call is opened ahead.** Since 2026-12-31 a request with a body is the last on its connection to
+  the provider, with every version of the sidecar (KiLocker ends it there). So that the next call does not wait for a handshake,
+  the sidecar opens a new connection while the answer is on its way, and keeps it for ten seconds. Measured from us-east-1, call
+  after call: Qwen in Singapore 753 ms before, 302 ms now; the others, whose handshake is short, up to 12 ms less.
+  You will see more connections to your providers, some of them closed without a request. In ticket mode this happens only
+  while one more of the ticket's `max_streams` stays free: with `max_streams=1` never.
+
+### Security
+- The provider's certificate list is held against what really arrived before anything is counted by it. Whoever is on the way to
+  the provider could announce 16 MB in a few bytes and keep the sidecar busy for seconds.
+
 ## [0.6.2] - 2026-12-31
 
 ### Security
