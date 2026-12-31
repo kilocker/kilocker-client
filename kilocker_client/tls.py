@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.poly1305 import Poly1305
 
 CT_ALERT, CT_HANDSHAKE, CT_APPLICATION_DATA, CT_CCS = 21, 22, 23, 20
 MAX_PLAINTEXT = 16384
+MAX_HANDSHAKE = 1 << 18      # a message after the handshake: the largest session ticket is half of it
 SUITES = {  # name -> (hash, key length, aead)
     "TLS_AES_128_GCM_SHA256": ("sha256", 16, "gcm"),
     "TLS_AES_256_GCM_SHA384": ("sha384", 32, "gcm"),
@@ -72,6 +73,7 @@ class ResponseReader:
         self._set_secret(server_secret)
         self.seq = rx_seq
         self.buf = bytearray()
+        self.hs = bytearray()        # a handshake message that is not whole yet
         self.closed = False          # close_notify received
         self.peer_requested_update = False
 
@@ -103,6 +105,8 @@ class ResponseReader:
             while i >= 0 and inner[i] == 0:
                 i -= 1
             ctype, pt = inner[i], inner[:i]
+            if self.hs and ctype != CT_HANDSHAKE:
+                raise ValueError("another record inside a TLS handshake message")
             if ctype == CT_APPLICATION_DATA:
                 yield pt
             elif ctype == CT_ALERT:
@@ -118,13 +122,17 @@ class ResponseReader:
                 self._handshake(pt)
 
     def _handshake(self, data):
-        off = 0
-        while off + 4 <= len(data):
-            t, n = data[off], int.from_bytes(data[off + 1:off + 4], "big")
-            body = data[off + 4:off + 4 + n]
-            off += 4 + n
+        self.hs += data                         # a message may span records, and a record hold several (RFC 8446 5.1)
+        while len(self.hs) >= 4:
+            t, n = self.hs[0], int.from_bytes(self.hs[1:4], "big")
+            if n > MAX_HANDSHAKE:
+                raise ValueError("a TLS handshake message too long")
+            if len(self.hs) < 4 + n:
+                return
+            body = bytes(self.hs[4:4 + n])
+            del self.hs[:4 + n]
             if t == 24:                         # KeyUpdate from the server: the last thing in its record (RFC 8446 5.1)
-                if off < len(data):
+                if self.hs:
                     raise ValueError("data after a KeyUpdate in the same record")
                 self._set_secret(_expand_label(self.hash_name, self.secret, b"traffic upd", self.hash_len))
                 self.seq = 0

@@ -18,6 +18,7 @@ import binascii
 import contextlib
 import itertools
 import os
+import re
 import shutil
 import ssl
 import struct
@@ -49,13 +50,19 @@ MAX_SERVER_HANDSHAKE = 256 * 1024       # bytes a provider may send before its h
 _NOT_AN_ANSWER = (TLSAlert, InvalidTag, ValueError, IndexError, struct.error)
 
 
+_WORD, _USE_ID = re.compile(r"[a-z0-9_]{1,64}"), re.compile(r"use_[A-Za-z0-9_-]{1,64}")
+
+
 class KiLockerError(Exception):
     """code / phase as KiLocker reports them. use_id is set once KiLocker wrote the head
     (the use is in the ledger), so a platform can reconcile a failed call.
     fatal is False only for an ERROR frame in which KiLocker said so (it keeps its stream open);
-    every other error, this client's own included, is fatal."""
+    every other error, this client's own included, is fatal.
+    What KiLocker or a meter says here goes on into the head of an answer (sidecar): a code is one word, a time a number."""
 
     def __init__(self, code, message="", phase="before_head", retry_after=None, use_id=None, fatal=True):
+        code = code if isinstance(code, str) and _WORD.fullmatch(code) else "protocol_violation"
+        retry_after = retry_after if type(retry_after) is int and retry_after > 0 else None
         super().__init__(f"{code}: {message}" if message else code)
         self.code, self.phase, self.retry_after, self.use_id = code, phase, retry_after, use_id
         self.fatal = fatal
@@ -576,9 +583,8 @@ class Response:
             data = await c._r.read(65536)
         except OSError as e:
             raise self._fail(e)
-        if not data:
-            self._parser.eof()
-            return False
+        if not data:            # no close_notify: whoever sits on the way can end a connection like this, and an answer without
+            return False        # a length would seem whole wherever they did (RFC 9112 9.8)
         await c._feed(data)
         return True
 
@@ -606,7 +612,7 @@ class DelegatedConnection:
         self._r = self._w = self._tls = None
         self.mode = self.suite = self.rx_seq = self.conn_id = self.server_check = None
         self._retained = None
-        self.redirects = True           # False: a host that the platform's link named, and nobody at KiLocker knows
+        self.redirects = True           # False: from a host that the platform's link named, or in ticket mode (request())
         self.busy = False
         self.reusable = True
         self.closed = False
@@ -742,9 +748,14 @@ class DelegatedConnection:
             except wire.WireError:
                 raise KiLockerError("bad_request", "the request's path and headers are too long (64 KiB together)") from None
             _, head, records = await self._expect(wire.HEAD)
+            if not isinstance(head.get("use_id"), str) or not _USE_ID.fullmatch(head["use_id"]):
+                raise KiLockerError("protocol_violation", "KiLocker named no use")
             use_id = head["use_id"]
             self.requests += 1
-            self.dropped_headers, self.redirects = head.get("dropped_headers", []), head.get("redirects") is not False
+            dropped, sent_names = head.get("dropped_headers"), {h[0] for h in headers}
+            self.dropped_headers = [h for h in dropped if isinstance(h, str) and h in sent_names] if isinstance(dropped, list) else []
+            # In ticket mode the platform's meter says what the provider answered, and only the check at the end shows whether it did.
+            self.redirects = head.get("redirects") is not False and self._retained is None
             self._w.write(records)
             chunks = body_chunks(body)
             seq, i = head["body_seq"], 0

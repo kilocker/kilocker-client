@@ -2,17 +2,17 @@
 
     kilocker-upload add    --server https://app.kilocker.com --email you@example.com --connector openai \
                            --pcr0 <published PCR0> [--label NAME] [--hours N] [--key-file PATH]
-                           [--new-authenticator | [--owner own_...] --seed-file PATH | --code N]
+                           [--new-authenticator | --owner own_... --seed-file PATH | --code N]
                            [--host HOST [--base /PREFIX]]
     --host: a provider whose keys each have a host of their own needs it: --connector azure-openai
     --host your-resource.openai.azure.com, or --connector openai-compatible --host api.example.com for any provider
     that speaks the OpenAI API (--base: the path its API lives under, if any). The key is only ever sent there.
     kilocker-upload rotate --server ... --email ... --key-id key_... --connector openai --pcr0 <published PCR0>
-                           [--key-file PATH] [--owner own_...] --seed-file PATH | --code N
+                           [--key-file PATH] --owner own_... --seed-file PATH | --code N
                            [--host HOST [--base /PREFIX]]
     --connector, --host and --base as the key was stored: the command refuses when the service lists others, because
     they decide who receives the new key.
-    kilocker-upload approve --server ... --token kot_... --app cli_... [--app-key ed25519:...] --key-id key_...
+    kilocker-upload approve --server ... --token kot_... --app cli_... --app-key ed25519:... --key-id key_...
                            --seed-file PATH | --code N --pcr0 <published PCR0> [--uses N] [--per-minute N] [--days N] [--max-body-mb N] [--direct]
                            [--host HOST [--base /PREFIX]] [--redirect-uri URI --state S]
     kilocker-upload verify --server https://app.kilocker.com --pcr0 <PCR0[,PCR0...]> | --pcr0 @kilocker-pcr0.json
@@ -709,8 +709,9 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
         s.add_argument("--code", help="the 6-digit code, instead of --seed-file")
         if name == "approve":
             s.add_argument("--app", required=True)
-            s.add_argument("--app-key", help="the app's public key (ed25519:…), as the platform gives it: then the terms must "
-                                             "name this key, by which the sealed code recognises the app")
+            s.add_argument("--app-key", required=True,
+                           help="the app's public key (ed25519:…), as the platform gives it: by this key the sealed code "
+                                "recognises the app, so the terms must name it and not one that the service puts there")
             s.add_argument("--key-id", required=True)
             for n, none in (("uses", "no limit"), ("per-minute", "no limit"), ("days", DEFAULT_DAYS), ("max-body-mb", DEFAULT_BODY_MB)):
                 s.add_argument("--" + n, default="", type=_count, help=f"left out: {none}")
@@ -792,11 +793,13 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
                 print("REFUSED: this account approves with a passkey, and a passkey signs in a browser: store "
                       "further keys and replace keys on the page. Nothing was sent.", file=out)
                 return 1
+            if not a.owner:
+                print("REFUSED: whoever holds the method a key is stored under can approve its use. Compare this id with the one "
+                      f"you were shown when you set it up, and say it: --owner {factor['id']}. Nothing was sent.", file=out)
+                return 1
             ok, seed = _code_source(a, out)
             if not ok:
                 return 1
-            if not a.owner:
-                print("  its id was compared with nothing: --owner compares it", file=out)
         elif a.cmd == "add" and a.new_authenticator:
             owner_key = "totp:new"
         else:
@@ -942,14 +945,11 @@ def _approve(a, owner, j, att, out):
     want = {"app": a.app, "key": a.key_id, "hosts": own_host(a.host) or "*", "base": a.base or "",
             "direct": "yes" if a.direct else "no", "uses": a.uses or "unlimited", "per_minute": a.per_minute or "unlimited",
             "days": a.days or str(DEFAULT_DAYS), "max_body_bytes": str(int(a.max_body_mb or DEFAULT_BODY_MB) * 2 ** 20)}
-    if a.app_key:
-        try:
-            want["app_key"] = hashlib.sha256(unb64u(a.app_key.removeprefix("ed25519:"))).hexdigest()
-        except ValueError:
-            print("REFUSED: --app-key is not a public key (ed25519:…). Nothing was approved.", file=out)
-            return 1
-    else:
-        print("the app's key in these terms (app_key) was compared with nothing: --app-key compares it", file=out)
+    try:
+        want["app_key"] = hashlib.sha256(unb64u(a.app_key.removeprefix("ed25519:"))).hexdigest()
+    except ValueError:
+        print("REFUSED: --app-key is not a public key (ed25519:…). Nothing was approved.", file=out)
+        return 1
     wrong = [k for k, v in want.items() if got.get(k, "") != v]
     if wrong:
         print("REFUSED: the service proposed other terms than you asked for: " + ", ".join(

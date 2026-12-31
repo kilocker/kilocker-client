@@ -4,6 +4,27 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-31
+
+### Security
+- **`kilocker-upload` no longer goes on without what only you can know.** `approve` needs the app's public key (`--app-key`, as
+  the platform gives it), and `add` / `rotate` on an account that has an approval method need that method's id (`--owner`, shown
+  when it was set up). Both could be left out: the command then said that it had compared nothing and took what the service named,
+  and a service that means harm could name one of its own. **A script that leaves them out now stops before anything is sent.**
+- **Ticket mode: the platform's response meter could fill the memory** of the machine the sidecar runs on with answers that
+  nobody had asked for. An answer too many, or one longer than the bytes it is for, now ends the link to it.
+- **Ticket mode: a redirect arrives without the address it leads to**, as it does since 0.6.0 for a host that the platform's link
+  named. There the platform's meter says what the provider answered, and many libraries follow a redirect by themselves.
+- What KiLocker says about a call (error code, use id, time to wait, dropped headers) is looked at before it becomes a header of
+  the answer: it could have added headers of its own, or a whole answer.
+
+### Fixed
+- **An answer without a length counted as whole when the connection just ended.** Anybody on the way can end a connection, so only
+  the provider's own end of TLS (close_notify) ends such an answer now. Without it your connection ends with a reset, and in the
+  SDK `Response.read()` raises `provider_closed`. Answers with a length and chunked ones, which is what providers send, always
+  had this check.
+- A TLS message of the provider that came in pieces (a long session ticket, for example) was misread, and could end the call.
+
 ## [0.6.1] - 2026-12-27
 
 ### Security

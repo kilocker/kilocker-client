@@ -173,6 +173,12 @@ class MeterError(Exception):
         self.code, self.message, self.fatal = code, message, fatal
 
 
+class _Answers(asyncio.Queue):
+    """What the meter says on one stream: an answer to each question, and one word more when the stream is over there. The meter
+    is the platform's; without this it could fill the memory of its user's machine."""
+    due = 1
+
+
 class _Line:
     """One TLS connection to the meter and the streams on it."""
 
@@ -188,6 +194,9 @@ class _Line:
                 sid, op, obj, payload = await wire.read_frame(self.pulse)
                 q = self.queues.get(sid)
                 if q is not None:
+                    q.due -= 1
+                    if q.due < 0:
+                        raise MeterError("protocol_violation", "it answers more than it was asked")
                     q.put_nowait((op, obj, payload))
         except asyncio.IncompleteReadError:
             why = "the meter closed the link"
@@ -227,7 +236,7 @@ class MeterLink:
         self._line = _Line(r, w)
 
     def stream(self, sid):
-        self._streams[sid] = [asyncio.Queue(), None]
+        self._streams[sid] = [_Answers(), None]
 
     def forget(self, sid):
         _, line = self._streams.pop(sid, (None, None))
@@ -259,6 +268,7 @@ class MeterLink:
 
     async def ask(self, sid, op, obj=None, *parts, expect, seconds=None):
         stream, asked = self._streams[sid], time.monotonic()
+        stream[0].due += 1
         try:
             async with asyncio.timeout(seconds or METER_TIMEOUT):
                 await self.send(sid, op, obj, *parts)
@@ -286,17 +296,20 @@ class MeteredReader:
 
     def __init__(self, link, sid, retained):
         self.link, self.sid, self.retained = link, sid, retained
+        self._left = 0                  # bytes the meter has got and not answered for: what they hold is shorter than they are
         self.closed = False
         self.peer_requested_update = False
         self._plain = collections.deque()
 
     async def feed(self, data, seconds=None):
         self.retained.add_wire(data)
+        self._left += len(data)
         obj, payload = await self.link.ask(self.sid, wire.M_DATA, {}, data, expect=wire.M_PLAIN, seconds=seconds)
         lens = obj.get("recs", [])
         if not isinstance(lens, list) or sum(lens) != len(payload) or any(
-                not isinstance(n, int) or n < 0 for n in lens):
+                not isinstance(n, int) or n < 0 for n in lens) or len(payload) > self._left:
             raise MeterError("protocol_violation", "bad M_PLAIN")
+        self._left -= len(payload)
         off = 0
         for n in lens:
             rec = payload[off:off + n]
