@@ -723,14 +723,15 @@ class DelegatedConnection:
                                 f"or answered wrongly: {e!r}")
 
     async def request(self, method, path, headers=(), body=b"", request_id=None, attempt=1, keep_alive=True,
-                      head_timeout=None, give_up=None):
+                      head_timeout=None, give_up=None, taken=None):
         """Send one request; returns the Response once its head arrived. head_timeout
         bounds the wait for the provider's response head (KiLockerError
         provider_timeout, phase after_head). After an error the connection either stays usable for the next
         request (`reusable`) or is over: _usable_after() is the rule. In short: without permits, a refusal KiLocker
         marked not fatal before the head (rate_limited, method_not_allowed, ...) keeps it; on a ticket with a
         permit key only the meter's own permit_refused does. `give_up()`, asked right before the REQUEST goes to
-        KiLocker: True ends the request there (KiLockerError client_gone; nothing was sent)."""
+        KiLocker: True ends the request there (KiLockerError client_gone; nothing was sent). `taken()` is called
+        once KiLocker has let the request through and its head is there to be sent."""
         if self.busy or not self.reusable:
             raise KiLockerError("protocol_violation", "connection not available")
         self.busy = True
@@ -752,6 +753,8 @@ class DelegatedConnection:
                 raise KiLockerError("protocol_violation", "KiLocker named no use")
             use_id = head["use_id"]
             self.requests += 1
+            if taken is not None:
+                taken()
             dropped, sent_names = head.get("dropped_headers"), {h[0] for h in headers}
             self.dropped_headers = [h for h in dropped if isinstance(h, str) and h in sent_names] if isinstance(dropped, list) else []
             # In ticket mode the platform's meter says what the provider answered, and only the check at the end shows whether it did.

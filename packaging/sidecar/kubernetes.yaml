@@ -32,7 +32,7 @@ spec:
         fsGroup: 10001                      # the image's user: it reads the app key through this group
       initContainers:
         - name: kilocker-sidecar
-          image: registry.example.com/kilocker-sidecar:0.6.3   # your private registry
+          image: registry.example.com/kilocker-sidecar:0.6.4   # your private registry
           restartPolicy: Always
           env:
             - {name: KILOCKER_LISTEN, value: "127.0.0.1:8787"}

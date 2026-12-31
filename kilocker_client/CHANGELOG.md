@@ -4,6 +4,13 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.4] - 2026-12-31
+
+### Fixed
+- 0.6.3 opened the next connection a tenth of a second after a call had its own, whether the call was let through or not. Where
+  KiLocker's answer takes longer than that, a refused call (a revoked grant, for instance) stood in the key owner's record twice.
+  Now the next connection is opened only behind a request that KiLocker let through.
+
 ## [0.6.3] - 2026-12-31
 
 ### Added

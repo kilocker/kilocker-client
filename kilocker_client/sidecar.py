@@ -80,7 +80,7 @@ IDLE_MAX = 30.0             # seconds a connection to a provider is kept for the
 # The same for one that carried no request yet: several providers close such a connection after 15 s, to the tenth of a second
 # (measured 2026-12-31), and a request that meets that moment is lost.
 SPARE_MAX = 10.0
-SPARE_AFTER = 0.1           # seconds a call has its connection before the next one is opened: a burst of calls goes first
+SPARE_AFTER = 0.1           # seconds between a request that was let through and the next connection: a burst of calls goes first
 TIDY_EVERY = 5.0            # seconds between two looks for idle connections that are over
 # Ticket mode: how long a request is carried on after its local client left. KiLocker's own limit for a response
 # in flight (`response_open_seconds`): nothing is carried longer than KiLocker keeps it open.
@@ -344,15 +344,23 @@ class Sidecar:
         path = "/" + (parts[3] if len(parts) > 3 else "")
         if not body:
             return await self._call(local, method, grant, host, path, headers, low, body)
-        ahead = self._ahead.setdefault((grant, host), Ahead())
+        key, timers = (grant, host), []
+
+        def taken():
+            """Only behind a request that KiLocker let through: the opening of another connection after a refusal (a revoked
+            grant, for instance) would be refused as well, and stand in the key owner's record as a second one."""
+            timers.append(asyncio.get_running_loop().call_later(SPARE_AFTER, self._open_next, key))
+        ahead = self._ahead.setdefault(key, Ahead())
         ahead.calls += 1
         try:
-            return await self._call(local, method, grant, host, path, headers, low, body)
+            return await self._call(local, method, grant, host, path, headers, low, body, taken)
         finally:
+            for t in timers:
+                t.cancel()
             ahead.calls -= 1
-            self._forget((grant, host))
+            self._forget(key)
 
-    async def _call(self, local, method, grant, host, path, headers, low, body):
+    async def _call(self, local, method, grant, host, path, headers, low, body, taken=None):
         writer = local.writer
         fwd = [(k, v) for k, v in headers if k.lower() not in DROP and not k.lower().startswith("x-kilocker-")]
         request_id = low.get("x-kilocker-request-id") or low.get("x-request-id") or uuid.uuid4().hex
@@ -373,11 +381,9 @@ class Sidecar:
                 # (ticket mode: open() has its own limit, and nothing was sent yet; give_up asks before anything is)
                 opening = self._conn(grant, host, fresh=tries == 2)
                 c, reused = await (opening if carry else self._while_client_there(local, opening))
-                if body:
-                    asyncio.get_running_loop().call_later(SPARE_AFTER, self._open_next, (grant, host))
                 resp = await self._while_client_there(local, c.request(
                     method, path, fwd, body, request_id=request_id, attempt=attempt, keep_alive=True,
-                    head_timeout=self.head_timeout, give_up=give_up), carry)
+                    head_timeout=self.head_timeout, give_up=give_up, taken=taken), carry)
             except ClientGone:
                 if c is not None:
                     await c.close()
