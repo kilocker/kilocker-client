@@ -1,0 +1,28 @@
+# measurements/kilocker-pcr0.json lists the code that may open the keys stored at KiLocker (https://kilocker.com/verify). Every
+# version of it is signed here, by GitHub for this repository, and entered into Sigstore's public log, where nobody can change or
+# remove it afterwards, KiLocker included. To check that the list you were given is one of them:
+#
+#   gh attestation verify kilocker-pcr0.json --repo kilocker/kilocker-client
+name: measurements
+
+on:
+  push:
+    branches: [main]
+    paths: [measurements/kilocker-pcr0.json]
+
+permissions: {}
+
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write          # GitHub's word that this repository's workflow is asking
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: measurements/kilocker-pcr0.json

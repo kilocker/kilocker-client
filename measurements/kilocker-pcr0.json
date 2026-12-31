@@ -1,0 +1,54 @@
+{
+  "about": "Code measurements (PCR0) of KiLocker's sealed code, the code that alone can decrypt stored keys. Append-only: entries are never removed, and an entry's measurement and from date never change; a measurement is retired by setting its until date. Accepted now: entries with a from date and no until date. from null: published ahead, not running yet. Check with: kilocker-upload verify --server https://app.kilocker.com --pcr0 @kilocker-pcr0.json. See https://kilocker.com/verify",
+  "service": "https://app.kilocker.com",
+  "measurements": [
+    {
+      "pcr0": "e38d0c040c11f5b5b476950a9cf13bcf6335cb4229038977f6bef53fcc84260c595bc0895057efb98653cd6c6a634a30",
+      "from": "2026-11-07",
+      "until": "2026-11-09",
+      "note": "First release in an AWS Nitro Enclave: stored keys are decrypted only inside it."
+    },
+    {
+      "pcr0": "6f1e0f76a10218b74399fb3dac04e8533e531d081526a0a9f2bdb7afc50b84a50a6d4c3404811168e0169f20c3641274",
+      "from": "2026-11-08",
+      "until": "2026-11-23",
+      "note": "Adds the public attestation with the sealed code's own reading of the key policy, re-read every minute. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "3e451ab9a98152a0f69c2c8abf8c6ddb66918ef13a75e3eed6beafeb53d54272c17a1d5de2aefe3d6cfcc118deb7afaa",
+      "from": "2026-11-09",
+      "until": "2026-11-23",
+      "note": "Sealed code update. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "68c3a8d1fb96211f0f1a7237282053c2f9817b620b2fd75561a256cddc100ce33b66a72b1a739cd86c484db42a08f7f7",
+      "from": "2026-11-23",
+      "until": "2026-12-25",
+      "note": "Sealed code update. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "8d23c533270b6b0d511e089e37c8056f82016cade623b0ba70c9c0090e6ed270795634dfbbe23c51af2f54d071a178d2",
+      "from": "2026-11-23",
+      "until": "2026-12-25",
+      "note": "Sealed code update: storing another key or replacing one needs the owner's own passkey or authenticator code. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "89337d71736876388c3b0f571f047236f05c71e4e33eebcce5b7a894dfa1ae6c561c474062c7cd6b39fec4e71e6aa825",
+      "from": "2026-12-25",
+      "until": "2026-12-27",
+      "note": "Sealed code update: a key can be stored for a provider host that is not on KiLocker's own list, and then works for that one host only. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "da6262ddfb1e8aba98aa5affba378ac2cb48525ff36345bd9b157fdc3b96427959686bab693c0ed0d916b3db2cc8612c",
+      "from": "2026-12-25",
+      "until": "2026-12-27",
+      "note": "Sealed code update: a request to a provider that is not on KiLocker's own list may carry one more header, the platform's code for the customer it comes from. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "79870b779296cfe07e92edd6fbc2255c1e4cdc17798beb6d182baa561b48eb98df95d794d14c3b5d842c60f1211218b3",
+      "from": "2026-12-27",
+      "until": null,
+      "note": "Sealed code update: the list of public certificate authorities by which the code recognises a provider is renewed; it no longer holds one that browsers withdrew in October 2026. AWS KMS is recognised by Amazon's own root certificates only. Built from the same source in testing and in production, with the same measurement."
+    }
+  ]
+}
