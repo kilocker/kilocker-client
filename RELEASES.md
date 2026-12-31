@@ -4,6 +4,18 @@ Each entry follows `packaging/sidecar/RELEASE.md`. Newest first.
 
 
 ```
+kilocker-sidecar 0.6.4
+source commit   75c7bf91dc7efdea12faf095dc6d3464c66f4bc6   (tag sidecar-0.6.4)
+built with      packaging/sidecar/build.sh --out <dir> --commit sidecar-0.6.4
+                BuildKit moby/buildkit:v0.34.2@sha256:c5f8862f…, base python:3.12.16-slim-bookworm@sha256:632b142d…,
+                SOURCE_DATE_EPOCH 1798759244
+wheel           kilocker_client-0.6.4-py3-none-any.whl  sha256 92a8ef729e493eb5f5143586611a20a9dca4794c5444758e3af2c6a991d435b3
+image           linux/amd64  digest sha256:cab1fefa19b2b79fbe275568fdc965576c9e7d84d3b30743b030df6961ecdd5d
+                (config sha256:83285bb3d101add28a7375c7d779a5d62b4543aab7abe39798a5728f61803f33)
+checked         two clean builds (fresh builder, --no-cache --pull), 2026-12-31: identical values
+```
+
+```
 kilocker-sidecar 0.6.3
 source commit   3c6f54a8c11e5e475000d59eb228d3106e7b6795   (tag sidecar-0.6.3)
 built with      packaging/sidecar/build.sh --out <dir> --commit sidecar-0.6.3
