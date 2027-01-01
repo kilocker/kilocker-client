@@ -54,7 +54,7 @@
       "pcr0": "5b1aa0904f8d0eea5ab48fee403723b0639d9eb0d146021f7ce379e4b7dddc69e098e15cc33c296a15fba5eef114d2d6",
       "from": "2026-12-31",
       "until": null,
-      "note": "Used once, while stored keys move to a new AWS KMS key: inside the enclave it opens each record and seals it again under the new key. It has no other function and never answers a customer. Built from the same source in testing and in production, with the same measurement."
+      "note": "For our standby in a second AWS account: inside the enclave it opens each stored record under the AWS KMS key in use and seals it again under the key of the standby, once an hour and on the day production moves there. It has no other function and never answers a customer. Built from the same source in testing and in production, with the same measurement."
     },
     {
       "pcr0": "33424175cf9ca8a96b4937cd2b423df179fb839ef9c168b438458fdea70ac09d6c4cb70def4ac37a521383b3d860a5b2",
@@ -66,7 +66,7 @@
       "pcr0": "e13f467dd9fa3c55394dc9b6e228431bf429130f0f5bb91355c9ee07463a0eb3f6ee228a5b9831d1ebe0b76f0f96c641",
       "from": "2027-01-01",
       "until": null,
-      "note": "Sealed code update, for the new AWS KMS key. Published ahead: it answers customers once the stored keys have moved. Built from the same source on two machines, with the same measurement."
+      "note": "Sealed code update, for the AWS KMS key of our standby. Published ahead: once an hour it looks whether it can open every record there, and it answers customers when the standby takes over or production moves there. Built from the same source on two machines, with the same measurement."
     }
   ]
 }
