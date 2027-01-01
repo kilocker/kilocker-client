@@ -4,6 +4,30 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2027-01-01
+
+**Every sidecar needs this version before KiLocker's next sealed code goes live**: from then on an older one is refused at once with
+`client_upgrade_required`. The day will be told beforehand. Until then this version works with KiLocker as it is today, and nothing
+changes for your application, your meter or your tickets.
+
+### Security
+- **A request is written only if this sidecar asked for it.** Where KiLocker's sealed code offers it, the sidecar and the sealed code
+  have a channel of their own on every connection to a provider. The service between them, which carries the frames, cannot make a
+  request, change one, or put one in another's place; it cannot read a request's body, and, where the sidecar runs with the app's
+  own credentials, it cannot read the answer either.
+- What comes back for a request (its head, the material for its body) is taken only if the sealed code sent it for exactly that
+  request. Anything else ends the connection with `protocol_violation` before a byte of it reaches the provider, and is not sent again.
+- How the records of a body are made follows from the cipher suite that the sidecar checked itself, not from what the service says.
+- The first bytes to a provider, which KiLocker's service hands over, are looked at before they leave your machine: one TLS ClientHello
+  for the host you asked for, or nothing.
+
+### Changed
+- When KiLocker cannot use any key for the moment (`kms_unavailable`, `kms_not_ready`, `kms_policy_unsafe`), the sidecar answers 503,
+  as for `connection_lost`, and no longer 502: nothing reached the provider, and the call can go elsewhere.
+- The container image has `cryptography` 51.0.1 (OpenSSL 4.1.1).
+- A connection that is opened ahead says so to KiLocker. Is the access over by then (revoked, expired, a ticket used up), nobody has
+  tried to use the key, and no attempt stands in the key owner's record. The call that comes stands there, as always.
+
 ## [0.6.4] - 2026-12-31
 
 ### Fixed

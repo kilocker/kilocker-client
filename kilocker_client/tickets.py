@@ -56,6 +56,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 MAGIC = "kilocker-ticket/2"
 PROOF_MAGIC = b"kilocker-ticket-proof/1|"
+PROOF_MAGIC_2 = b"kilocker-ticket-proof/2|"
 PERMIT_MAGIC = b"kilocker-permit/1|"
 FIELDS = ("ticket", "grant", "app", "session_key", "meter_key", "meter", "permit_key", "hosts", "methods", "paths",
           "uses", "per_minute", "bytes", "max_body_bytes", "max_streams", "ends", "created", "nonce")
@@ -253,9 +254,11 @@ def verify_ticket(app_public_key, ticket_bytes, sig):
     return parse(ticket_bytes)
 
 
-def session_proof_message(ticket_id_hash, host, challenge):
-    """What the session key signs on each stream: tid | host | the 32 challenge bytes."""
-    return PROOF_MAGIC + ticket_id_hash.encode() + b"|" + host.encode() + b"|" + challenge
+def session_proof_message(ticket_id_hash, host, challenge, client_key=None):
+    """What the session key signs on each stream: tid | host | the 32 challenge bytes, and behind them the key this client
+    made for the connection (channel.py; None: this KiLocker has no channel yet)."""
+    message = ticket_id_hash.encode() + b"|" + host.encode() + b"|" + challenge
+    return PROOF_MAGIC + message if client_key is None else PROOF_MAGIC_2 + message + client_key
 
 
 # --- permits ------------------------------------------------------------------------------------------

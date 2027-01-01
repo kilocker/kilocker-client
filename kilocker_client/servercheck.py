@@ -189,12 +189,10 @@ def _verify_cv(leaf, cv_body, digest):
     return f"0x{scheme:04x}"
 
 
-def verify_handshake(client_hello, server_bytes, server_hs_secret, suite_name, host, roots=None):
-    """client_hello: the bytes the client sent (KiLocker's HS_OUT payload). server_bytes: every byte read from the
-    server up to READY. Returns (leftover, info): the server bytes after the server Finished, and a summary."""
-    host = host.lower()
-    roots = roots or default_roots()
-    recs, rest = _records(client_hello)
+def check_client_hello(data, host):
+    """`data` is one ClientHello that names `host`, and nothing besides. Returns the message. Checked before a byte of it goes out:
+    it comes from KiLocker, and it goes to the provider from this machine's address."""
+    recs, rest = _records(data)
     if rest or not recs or any(t != CT_HANDSHAKE for t, _, _ in recs):
         raise CheckError("ClientHello is not a handshake record")
     buf = bytearray(b"".join(b for _, _, b in recs))
@@ -202,10 +200,21 @@ def verify_handshake(client_hello, server_bytes, server_hs_secret, suite_name, h
     if len(msgs) != 1 or buf or msgs[0][0] != HS_CLIENT_HELLO:
         raise CheckError("not one ClientHello")
     ch = msgs[0][1]
-    sni = client_hello_sni(ch)
-    if sni != host:
-        raise CheckError(f"ClientHello names {sni!r}, not {host!r}")
-    transcript = [ch]
+    try:
+        sni = client_hello_sni(ch)
+    except (IndexError, struct.error):
+        raise CheckError("ClientHello is cut short") from None
+    if sni != host.lower():
+        raise CheckError(f"ClientHello names {sni!r}, not {host.lower()!r}")
+    return ch
+
+
+def verify_handshake(client_hello, server_bytes, server_hs_secret, suite_name, host, roots=None):
+    """client_hello: the bytes the client sent (KiLocker's HS_OUT payload). server_bytes: every byte read from the
+    server up to READY. Returns (leftover, info): the server bytes after the server Finished, and a summary."""
+    host = host.lower()
+    roots = roots or default_roots()
+    transcript = [check_client_hello(client_hello, host)]
     if suite_name not in SUITES:
         raise CheckError(f"unknown suite {suite_name!r}")
     hname, key_len, aead = SUITES[suite_name]
@@ -276,6 +285,7 @@ def verify_handshake(client_hello, server_bytes, server_hs_secret, suite_name, h
                     raise CheckError("server Finished does not verify")
                 if plain:
                     raise CheckError("handshake bytes after the server Finished")
+                info["transcript"] = hashlib.new(hname, b"".join([*transcript, msg])).digest()
                 info.update(subject=leaf.subject.rfc4514_string(), issuer=leaf.issuer.rfc4514_string(),
                             not_after=leaf.not_valid_after_utc.isoformat(), suite=suite_name)
                 return data[off:], info

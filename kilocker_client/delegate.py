@@ -28,10 +28,10 @@ import time
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from . import __version__, meter, tickets, wire
+from . import __version__, channel, meter, tickets, wire
 from .net import NotPublic, OneAttempt, connect_any, connect_public, drop, keepalive, unconfirmed
 from .http1 import ResponseParser
-from .servercheck import CheckError, default_roots, verify_handshake
+from .servercheck import CheckError, check_client_hello, default_roots, verify_handshake
 from .tls import ResponseReader, TLSAlert, app_aad, body_chunks, seal_body_record
 
 CONNECT_TIMEOUT = 5.0       # seconds to reach KiLocker: TCP, TLS and WELCOME together; also check()'s limit
@@ -96,10 +96,18 @@ def public_key_text(key):
     return "ed25519:" + base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def app_proof_message(grant, host, challenge):
+def app_proof_message(grant, host, challenge, client_key=None):
     """What the app signs on each provider connection: the custodian's fresh challenge, bound to
-    the grant and the provider host."""
-    return f"kilocker-app-proof/1|{grant}|{host}|".encode() + challenge
+    the grant and the provider host, and the key this client made for the connection (channel.py; None:
+    this KiLocker has no channel yet)."""
+    if client_key is None:
+        return f"kilocker-app-proof/1|{grant}|{host}|".encode() + challenge
+    return f"kilocker-app-proof/2|{grant}|{host}|".encode() + challenge + client_key
+
+
+def mode_of(suite):
+    """How a body's records are made: with a one-time key for each (ChaCha20-Poly1305), or with tags asked for (AES-GCM)."""
+    return "onetime_key" if suite == "TLS_CHACHA20_POLY1305_SHA256" else "tag"
 
 
 class KiLocker:
@@ -180,10 +188,11 @@ class KiLocker:
             try:
                 keepalive(writer)
                 if self.ticket:
-                    hello = {"v": 2, "client_id": self.client_id, "agent": self.agent, "mode": "ticket"}
+                    hello = {"v": 2, "client_id": self.client_id, "agent": self.agent, "channels": [channel.VERSION],
+                             "mode": "ticket"}
                 else:
                     hello = {"v": 2, "client_id": self.client_id, "client_secret": self.client_secret,
-                             "agent": self.agent}
+                             "agent": self.agent, "channels": [channel.VERSION]}
                 writer.write(wire.encode(0, wire.HELLO, hello))
                 await writer.drain()
                 try:
@@ -192,6 +201,8 @@ class KiLocker:
                     raise ConnectionError("the connection was closed before KiLocker answered") from None
                 if op != wire.WELCOME:
                     raise KiLockerError(obj.get("code", "unauthorized"), obj.get("message", ""), retry_after=obj.get("retry_after"))
+                if obj.get("channel") not in (None, channel.VERSION):
+                    raise KiLockerError("protocol_violation", "KiLocker named a channel this client does not know")
             except BaseException:       # also the time limit: nothing half-open is left behind
                 writer.close()
                 raise
@@ -329,12 +340,13 @@ class KiLocker:
         finally:
             self._watcher = None
 
-    async def open(self, grant, host, port=443, connect_host=None, waited=0.0):
+    async def open(self, grant, host, port=443, connect_host=None, waited=0.0, ahead=False):
         """Open a delegated connection to `host` (the provider) under `grant` (in ticket mode: the ticket's).
         `connect_host`: connect there instead of looking `host` up. Without it, app mode (the platform's machine)
         connects to public addresses only (net.connect_public); an end user's machine is not held to that, since VPN
         software there may answer every name with a private address of its own. `waited`: how much of OPEN_TIMEOUT the caller
-        has used already, in a line for this provider."""
+        has used already, in a line for this provider. `ahead`: nobody has asked for anything yet; if the grant or the ticket is over
+        by now, or at its limit, the refusal does not go into the key owner's record."""
         if self.ticket and grant != self.ticket.grant:
             raise KiLockerError("grant_not_found", f"this machine's ticket is for {self.ticket.grant}, not {grant}")
         await self.up()
@@ -346,7 +358,7 @@ class KiLocker:
             else connect_any(connect_host or host, port))
         try:
             async with asyncio.timeout(max(0, OPEN_TIMEOUT - waited)) as limit:
-                return await self._open(conn, tcp, grant, host, limit)
+                return await self._open(conn, tcp, grant, host, limit, {"ahead": True} if ahead else {})
         except TimeoutError:
             code, why = ("provider_unreachable", f"cannot connect to {host}: no answer") if conn._w is None else \
                 ("handshake_failed", f"{host} did not finish the TLS handshake")
@@ -375,25 +387,35 @@ class KiLocker:
         finally:
             limit.reschedule(clock() + left)
 
-    async def _open(self, conn, tcp, grant, host, limit):
-        """The steps of open()."""
+    async def _open(self, conn, tcp, grant, host, limit, more):
+        """The steps of open(); `more` goes into OPEN."""
         sid = conn.sid
         with self._not_the_provider(limit):
             if self.ticket:
                 await self.send(sid, wire.OPEN, {"host": host, "ticket": base64.b64encode(self.ticket_bytes).decode(),
-                                                 "ticket_sig": base64.b64encode(self.ticket_sig).decode()})
+                                                 "ticket_sig": base64.b64encode(self.ticket_sig).decode(), **more})
             else:
-                await self.send(sid, wire.OPEN, {"grant": grant, "host": host})
+                await self.send(sid, wire.OPEN, {"grant": grant, "host": host, **more})
             hello = await conn._expect(wire.HS_OUT)
         try:
             challenge = base64.b64decode(hello[1]["challenge"], validate=True)
         except (KeyError, TypeError, ValueError, binascii.Error):
             raise KiLockerError("protocol_violation", "KiLocker sent no challenge for the app key")
-        if self.ticket:
-            msg = tickets.session_proof_message(self.tid, host, challenge)
-            first = {"session_sig": base64.b64encode(self.session_key.sign(msg)).decode()}
+        try:
+            check_client_hello(hello[2], host)
+        except CheckError as e:
+            raise KiLockerError("protocol_violation", f"what KiLocker sent to open the connection with is not sent on: {e}")
+        first = {}
+        if self.welcome.get("channel"):
+            conn._private, public = channel.new_key()
+            first["key"] = base64.b64encode(public).decode()
         else:
-            first = {"app_sig": base64.b64encode(self.app_key.sign(app_proof_message(grant, host, challenge))).decode()}
+            public = None
+        if self.ticket:
+            msg = tickets.session_proof_message(self.tid, host, challenge, public)
+            first["session_sig"] = base64.b64encode(self.session_key.sign(msg)).decode()
+        else:
+            first["app_sig"] = base64.b64encode(self.app_key.sign(app_proof_message(grant, host, challenge, public))).decode()
         try:
             conn._r, conn._w = await tcp
         except (OSError, asyncio.TimeoutError) as e:
@@ -422,7 +444,7 @@ class KiLocker:
                 first = {}
                 op, obj, payload = await conn._expect(wire.HS_OUT, wire.READY)
                 if op == wire.READY:
-                    flight = await self._ready(conn, host, hello[2], bytes(server_bytes), obj, payload)
+                    flight = await self._ready(conn, grant, host, hello[2], bytes(server_bytes), obj, payload)
             if op == wire.READY:
                 try:
                     conn._w.write(flight)
@@ -431,7 +453,7 @@ class KiLocker:
                     raise KiLockerError("handshake_failed", f"the connection to {host} broke during the TLS handshake: {e}")
                 return conn
 
-    async def _ready(self, conn, host, client_hello, server_bytes, obj, payload):
+    async def _ready(self, conn, grant, host, client_hello, server_bytes, obj, payload):
         """Check the provider, then set up the response path. Returns the flight, which may go out now."""
         try:
             flight, slot2, leftover = wire.split_parts(obj, payload)
@@ -449,17 +471,39 @@ class KiLocker:
         if mine != leftover:
             raise KiLockerError("cert_invalid", "READY leftover is not what followed the server Finished")
         conn.server_check = info
-        conn.mode, conn.suite, conn.rx_seq, conn.conn_id = obj["mode"], obj["suite"], obj["rx_seq"], obj.get("conn")
+        conn.mode, conn.suite, conn.rx_seq, conn.conn_id = mode_of(info["suite"]), info["suite"], obj.get("rx_seq"), obj.get("conn")
+        if conn._private is not None:
+            beside = self._channel(conn, grant, info["transcript"], obj)
         if self.ticket:
             if obj.get("rx") != "sealed" or not isinstance(conn.conn_id, str) or len(conn.conn_id) != 32:
                 raise KiLockerError("protocol_violation", "ticket mode READY must carry a sealed response key and conn")
             await self._meter_open(conn, slot2, leftover)
         else:
-            if obj.get("rx") != "secret":
+            if obj.get("rx") != ("secret" if conn.channel is None else "channel"):
                 raise KiLockerError("protocol_violation", "app mode READY must carry the response key")
-            conn._tls = ResponseReader(obj["suite"], slot2, obj["rx_seq"])
+            if conn.channel is not None:
+                try:
+                    suite, conn.rx_seq, slot2 = meter.parse_rx(beside)
+                except (KeyError, ValueError):
+                    suite = None
+                if suite != conn.suite:
+                    raise KiLockerError("protocol_violation", "KiLocker's channel carries no key for this connection's answers")
+            conn._tls = ResponseReader(conn.suite, slot2, conn.rx_seq)
             conn._tls.feed(leftover)
         return flight
+
+    def _channel(self, conn, grant, transcript, obj):
+        """Open what KiLocker's sealed code sent to this connection's key; returns what came beside the channel's secret."""
+        try:
+            envelope = base64.b64decode(obj["channel"], validate=True)
+        except (KeyError, TypeError, ValueError, binascii.Error):
+            raise KiLockerError("protocol_violation", "READY carries no channel")
+        try:
+            conn.channel, beside = channel.Channel.open(conn._private, envelope, self.tid if self.ticket else grant, conn.conn_id, transcript)
+        except channel.ChannelError as e:
+            raise KiLockerError("protocol_violation", str(e))
+        conn._private = None
+        return beside
 
     async def _meter_open(self, conn, envelope, leftover):
         link = self.meter
@@ -501,7 +545,7 @@ class KiLocker:
         t.add_done_callback(self._check_tasks.discard)
 
     async def wait_checks(self):
-        """Wait for every running response check (tests, shutdown)."""
+        """Wait for every running response check (tests)."""
         while self.ticket and self._check_tasks:
             await asyncio.gather(*list(self._check_tasks), return_exceptions=True)
 
@@ -611,6 +655,7 @@ class DelegatedConnection:
         self.kl, self.sid, self.q, self.grant, self.host = kl, sid, queue, grant, host
         self._r = self._w = self._tls = None
         self.mode = self.suite = self.rx_seq = self.conn_id = self.server_check = None
+        self._private = self.channel = None         # this connection's key until READY, and what it opened (channel.py)
         self._retained = None
         self.redirects = True           # False: from a host that the platform's link named, or in ticket mode (request())
         self.busy = False
@@ -741,6 +786,9 @@ class DelegatedConnection:
                    "request_id": request_id, "attempt": attempt, "keep_alive": keep_alive}
             if self.kl.ticket is not None and self.kl.ticket.permit_key:
                 req["permit"] = await self._permit(method, path, len(body))
+            if self.channel is not None:
+                mac = self.channel.request(self.requests + 1, method, path, req["headers"], len(body), keep_alive)
+                req["mac"] = base64.b64encode(mac).decode()
             if give_up is not None and give_up():
                 raise KiLockerError("client_gone", "the local client left before the request was sent")
             sent = True
@@ -749,6 +797,8 @@ class DelegatedConnection:
             except wire.WireError:
                 raise KiLockerError("bad_request", "the request's path and headers are too long (64 KiB together)") from None
             _, head, records = await self._expect(wire.HEAD)
+            if self.channel is not None:            # written for this request, by the sealed code: before it counts as one that went out
+                records = self._from_sealed(self.channel.head, mac, head.get("body_seq"), head.get("keep_alive"), records)
             if not isinstance(head.get("use_id"), str) or not _USE_ID.fullmatch(head["use_id"]):
                 raise KiLockerError("protocol_violation", "KiLocker named no use")
             use_id = head["use_id"]
@@ -766,7 +816,11 @@ class DelegatedConnection:
                 if i:
                     await self.kl.send(self.sid, wire.MORE, {"seq": seq + i})
                 _, ks, payload = await self._expect(wire.KEYSTREAM)
-                lens = ks["lengths"]
+                if self.channel is not None:
+                    payload = self._from_sealed(self.channel.window, seq + i, payload)
+                lens = ks.get("lengths")
+                if not isinstance(lens, list) or not lens or lens != [len(c) + 1 for c in chunks[i:i + len(lens)]]:
+                    raise KiLockerError("protocol_violation", "KiLocker cut the body into other records", phase="after_head")
                 total = sum(lens)
                 stream, otks = payload[:total], payload[total:]
                 off, cts, wire_out = 0, [], []
@@ -780,7 +834,11 @@ class DelegatedConnection:
                     parts, tags = range(0, len(cts), TAG_RECORDS), b""
                     self.kl._rising[self.sid] = total
                     for k in parts:
-                        await self.kl.send(self.sid, wire.TAG, {"seq": seq + i + k, "lengths": lens[k:k + TAG_RECORDS]}, *cts[k:k + TAG_RECORDS])
+                        some = cts[k:k + TAG_RECORDS]
+                        of = {"seq": seq + i + k, "lengths": lens[k:k + TAG_RECORDS]}
+                        if self.channel is not None:
+                            of["mac"] = base64.b64encode(self.channel.tags(of["seq"], some)).decode()
+                        await self.kl.send(self.sid, wire.TAG, of, *some)
                     for k in parts:
                         tags += (await self._expect(wire.TAGS))[2]
                         self.kl._rising[self.sid] -= sum(lens[k:k + TAG_RECORDS])
@@ -817,6 +875,13 @@ class DelegatedConnection:
             self.reusable = False
             self.busy = False
             raise
+
+    @staticmethod
+    def _from_sealed(opened, *args):
+        try:
+            return opened(*args)
+        except channel.ChannelError as e:
+            raise KiLockerError("protocol_violation", str(e)) from None
 
     async def _sent(self):
         """Wait until the provider has taken what was written, however slowly it does. One that takes nothing at all for

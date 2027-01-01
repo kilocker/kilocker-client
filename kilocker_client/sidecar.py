@@ -72,7 +72,7 @@ DROP = {"host", "connection", "keep-alive", "proxy-connection", "transfer-encodi
 STATUS = {"grant_not_found": 403, "grant_revoked": 403, "grant_expired": 403, "grant_exhausted": 403,
           "key_unavailable": 403, "key_expired": 403, "host_not_allowed": 403, "method_not_allowed": 405, "path_not_allowed": 403,
           "body_too_large": 413, "rate_limited": 429, "unauthorized": 401, "too_many_streams": 503,
-          "connection_lost": 503, "app_proof_invalid": 403, "grant_invalid": 403, "client_upgrade_required": 401, "provider_unreachable": 502, "provider_closed": 502, "provider_timeout": 504,
+          "connection_lost": 503, "kms_unavailable": 503, "kms_not_ready": 503, "kms_policy_unsafe": 503, "app_proof_invalid": 403, "grant_invalid": 403, "client_upgrade_required": 401, "provider_unreachable": 502, "provider_closed": 502, "provider_timeout": 504,
           "cert_invalid": 502, "handshake_failed": 502, "meter_unavailable": 502, "ticket_invalid": 403,
           "ticket_expired": 403, "ticket_revoked": 403, "ticket_exhausted": 403, "ticket_not_allowed": 403,
           "permit_invalid": 403, "permit_refused": 403, "bad_request": 400}
@@ -199,7 +199,7 @@ class Sidecar:
     def _old(c):
         return time.monotonic() - c.idle_since >= (IDLE_MAX if c.requests else SPARE_MAX)
 
-    async def _conn(self, grant, host, fresh=False):
+    async def _conn(self, grant, host, fresh=False, ahead=False):
         came = time.monotonic()
         while not fresh:
             if (c := self._take(grant, host)) is not None:
@@ -218,7 +218,7 @@ class Sidecar:
                     grant_host = min(self.idle, key=lambda k: self.idle[k][0].idle_since)
                     await self._take(*grant_host, oldest=True).close()
                 ch, port = self.connect_map.get(host, (None, 443))
-                return await self.kl.open(grant, host, port=port, connect_host=ch, waited=time.monotonic() - came), False
+                return await self.kl.open(grant, host, port=port, connect_host=ch, waited=time.monotonic() - came, ahead=ahead), False
 
     async def _next_comes(self, key):
         """Wait for a connection that is being opened for the next call, if nobody else does: it began before ours would."""
@@ -251,7 +251,7 @@ class Sidecar:
 
     async def _opened_ahead(self, key):
         try:
-            c, _ = await self._conn(*key, fresh=True)
+            c, _ = await self._conn(*key, fresh=True, ahead=True)
         except KiLockerError as e:          # the next call opens its own, and says so if that fails too
             log.info("no connection ahead to %s: %s", key[1], e.code)
         else:
