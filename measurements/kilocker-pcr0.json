@@ -59,8 +59,14 @@
     {
       "pcr0": "33424175cf9ca8a96b4937cd2b423df179fb839ef9c168b438458fdea70ac09d6c4cb70def4ac37a521383b3d860a5b2",
       "from": "2026-12-31",
+      "until": "2027-01-01",
+      "note": "Sealed code update, for the new AWS KMS key. Published ahead, and replaced by the next one before it answered any customer. Built from the same source in testing and in production, with the same measurement."
+    },
+    {
+      "pcr0": "e13f467dd9fa3c55394dc9b6e228431bf429130f0f5bb91355c9ee07463a0eb3f6ee228a5b9831d1ebe0b76f0f96c641",
+      "from": "2027-01-01",
       "until": null,
-      "note": "Sealed code update, for the new AWS KMS key. Published ahead: it answers customers once the stored keys have moved. Built from the same source in testing and in production, with the same measurement."
+      "note": "Sealed code update, for the new AWS KMS key. Published ahead: it answers customers once the stored keys have moved. Built from the same source on two machines, with the same measurement."
     }
   ]
 }
