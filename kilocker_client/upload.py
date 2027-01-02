@@ -33,7 +33,9 @@ What it does, all on your machine:
  2. fetches the sealed code's upload key with an attestation document, made for a fresh random nonce;
  3. verifies the document itself: COSE_Sign1 ES384 signature, certificate chain to the AWS Nitro
     Enclaves root (pinned by its SHA-256 fingerprint below), certificates valid at the document's time,
-    PCR0 (the measurement of the sealed code) in the list you pass, the nonce;
+    PCR0 (the measurement of the sealed code) in the list you pass, the nonce; and the sealed code's own
+    reading of the KMS key policy, as `verify` does: pass the whole published list (--pcr0 @FILE), for the
+    policy may name more than one measurement;
  4. encrypts the key to the upload key in the document (envelope below) and posts only the envelope.
 It shares no code with the service: everything a verifier must trust is in this file.
 
@@ -166,6 +168,8 @@ _ADDRESS = re.compile(r"^[a-z0-9.-]{1,253}(?:/[A-Za-z0-9._~-]{1,64}){0,4}\Z")
 # The sealed code re-reads the key policy every 60 s; a reading older than this (at the document's time) means it
 # has stopped re-reading, and the document no longer says what the policy is now.
 MAX_CHECK_AGE = 300
+# And a reading that is later than the document by more than two clocks of one machine can be apart is none.
+MAX_CHECK_AHEAD = 60
 
 
 class AttestationError(Exception):
@@ -373,8 +377,8 @@ def _when(epoch):
 def judge(att, pcr0_allowed, allow_local=False):
     """The plain-English report on a verified document (verify_attestation's result) and the problems that make it
     fail: (lines, problems). Problems: no key-policy reading (unless allow_local), a reading that failed the sealed
-    code's check or is not there yet, one older than MAX_CHECK_AGE at the document's time, or a code measurement the
-    policy lets decrypt that is not in pcr0_allowed."""
+    code's check or is not there yet, one older than MAX_CHECK_AGE at the document's time, without a time or later than
+    the document, or a code measurement the policy lets decrypt that is not in pcr0_allowed."""
     allowed = {x.lower() for x in pcr0_allowed}
     doc_time = dt.datetime.fromisoformat(att["timestamp"]).timestamp()
     lines, problems = [], []
@@ -403,6 +407,10 @@ def judge(att, pcr0_allowed, allow_local=False):
         if age > MAX_CHECK_AGE:
             problems.append(f"the sealed code last read the key policy {age:.0f} s before the document (it re-reads "
                             f"every 60 s; more than {MAX_CHECK_AGE} s means it has stopped)")
+        elif age < -MAX_CHECK_AHEAD:
+            problems.append(f"the sealed code says that it read the key policy {-age:.0f} s after the document was made")
+    elif k["ok"] is not None:
+        problems.append("the sealed code does not say when it read the key policy")
     if k["ok"] is None:
         problems.append("the sealed code has not read the key policy yet")
         lines.append("  verdict             not read yet")
@@ -766,15 +774,10 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
     else:
         owner.sign_in(a.email, get_link or (lambda: input(f"Paste the sign-in link sent to {a.email}: ")))
     try:
-        nonce = os.urandom(16)
-        j = owner.upload_key(nonce)
         try:
-            att = verify_attestation(unb64u(j["attestation"]), nonce, a.pcr0, a.allow_local)
+            j, att = _sealed_code(owner, a)
         except AttestationError as e:
             print(f"REFUSED: the server's sealed code did not verify: {e}. Nothing was sent.", file=out)
-            return 1
-        if att["upload_key"] is None:
-            print("REFUSED: the attestation carries no upload key. Nothing was sent.", file=out)
             return 1
         _print_attestation(att, out)
         if a.cmd == "approve":
@@ -862,8 +865,11 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
             seed = None
             for _ in range(3):
                 code = (get_code or (lambda: input("Type the 6-digit code it shows: ")))().strip()
-                n2 = os.urandom(16)
-                att2 = verify_attestation(unb64u(owner.upload_key(n2)["attestation"]), n2, a.pcr0, a.allow_local)
+                try:
+                    _, att2 = _sealed_code(owner, a)
+                except AttestationError as e:
+                    print(f"REFUSED: the server's sealed code did not verify: {e}. The code was not sent.", file=out)
+                    return 1
                 st, r2 = owner.post("/v1/owner/factor/confirm",
                                     {"box": encrypt_code(att2["upload_key"], code, confirm_aad(j["account"], o["id"]))})
                 if st == 200:
@@ -874,6 +880,20 @@ def run(argv=None, get_link=None, out=sys.stdout, get_code=None):
         return 0
     finally:
         owner.sign_out()
+
+
+def _sealed_code(owner, a):
+    """(what the service says of this account, the verified document with the sealed code's upload key). What `verify`
+    checks holds before anything is encrypted to that key; AttestationError otherwise."""
+    nonce = os.urandom(16)
+    j = owner.upload_key(nonce)
+    att = verify_attestation(unb64u(j["attestation"]), nonce, a.pcr0, a.allow_local)
+    if att["upload_key"] is None:
+        raise AttestationError("the attestation carries no upload key")
+    problems = judge(att, a.pcr0, a.allow_local)[1]
+    if problems:
+        raise AttestationError("; ".join(problems))
+    return j, att
 
 
 def _verify(a, ap, out):

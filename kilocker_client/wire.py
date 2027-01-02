@@ -5,6 +5,7 @@ import struct
 import time
 
 MAX_FRAME = 4 * 1024 * 1024
+_HEAD = struct.Struct("!IIBH")      # bytes that follow, stream, op, length of the JSON
 
 HELLO, WELCOME, PING, PONG = 0x01, 0x02, 0x03, 0x04
 OPEN, HS_OUT, HS_IN, READY = 0x10, 0x11, 0x12, 0x13
@@ -29,7 +30,7 @@ def encode(stream, op, obj=None, *parts):
     n = 4 + 1 + 2 + len(j) + len(payload)
     if n > MAX_FRAME or len(j) > 0xffff:
         raise WireError("frame too large")
-    return struct.pack("!IIBH", n, stream, op, len(j)) + j + payload
+    return _HEAD.pack(n, stream, op, len(j)) + j + payload
 
 
 class Pulse:
@@ -65,22 +66,27 @@ def split_parts(obj, payload):
 
 async def read_frame(reader):
     """Returns (stream, op, obj, payload). Raises asyncio.IncompleteReadError at EOF."""
-    return (await read_sized(reader))[1:]
+    stream, op, jl, pl = await read_head(reader)
+    return stream, op, *await read_rest(reader, jl, pl)
 
 
-async def read_sized(reader):
-    """The same behind the length of the frame's JSON: once it is read, it takes far more memory than it had bytes."""
-    n = struct.unpack("!I", await reader.readexactly(4))[0]
+async def read_head(reader):
+    """How a frame begins: (stream, op, length of its JSON, length of its payload). So what the rest takes is known before it is read."""
+    n, stream, op, jl = _HEAD.unpack(await reader.readexactly(_HEAD.size))
     if not 7 <= n <= MAX_FRAME:
         raise WireError("bad frame length")
-    body = await reader.readexactly(n)
-    stream, op, jl = struct.unpack("!IBH", body[:7])
     if 7 + jl > n:
         raise WireError("bad JSON length")
+    return stream, op, jl, n - 7 - jl
+
+
+async def read_rest(reader, jl, pl):
+    """(obj, payload) of the frame whose beginning was read_head's."""
+    body = await reader.readexactly(jl + pl)
     try:
-        obj = json.loads(body[7:7 + jl]) if jl else {}
+        obj = json.loads(body[:jl]) if jl else {}
     except (ValueError, RecursionError):
         raise WireError("bad JSON")
     if not isinstance(obj, dict):
         raise WireError("JSON must be an object")
-    return jl, stream, op, obj, body[7 + jl:]
+    return obj, body[jl:]

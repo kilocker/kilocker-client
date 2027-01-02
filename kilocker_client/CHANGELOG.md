@@ -4,6 +4,17 @@ All notable changes to the KiLocker client (SDK and `kilocker-sidecar`) are reco
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2027-01-02
+
+Only the command `kilocker-upload` works differently. The sidecar does what it did in 0.7.0, so a running one needs no update.
+
+### Security
+- `kilocker-upload add`, `rotate` and `approve` now ask for all that `verify` asks for, before they send anything: besides AWS's signature
+  and the measurement of the running code, the sealed code's own reading of the KMS key policy has to pass, to be from the last five minutes,
+  and to let nothing decrypt that is not in your list. Pass the whole published list (`--pcr0 @kilocker-pcr0.json`): the policy names every
+  measurement that may decrypt, and there can be more than the one that is running.
+- All of them, `verify` too, refuse a reading that says it has passed and not when it was made, or that it was made after the document.
+
 ## [0.7.0] - 2027-01-01
 
 **Every sidecar needs this version before KiLocker's next sealed code goes live**: from then on an older one is refused at once with
